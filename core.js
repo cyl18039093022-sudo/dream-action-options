@@ -5,6 +5,7 @@ export const MODES = Object.freeze(['off', 'director', 'normal', 'nsfw']);
 export const THEMES = Object.freeze(['tavern', 'light']);
 export const INPUT_MODES = Object.freeze(['append-input', 'direct-send']);
 export const API_MODES = Object.freeze(['reuse-st', 'custom-openai']);
+export const DIRECTOR_GEN_SOURCES = Object.freeze(['main-model', 'aux-api']);
 
 export const DEFAULT_DIRECTOR_QUESTIONS = Object.freeze({
   q1: Object.freeze({
@@ -50,23 +51,23 @@ export const DEFAULT_DIRECTOR_QUESTIONS = Object.freeze({
     ]),
   }),
   q3: Object.freeze({
-    title: '本轮 NSFW 倾向？',
+    title: '本轮 NSFW 与氛围倾向？',
     slots: Object.freeze([
       Object.freeze({
-        label: '随剧情自然发展',
-        desc: '',
+        label: '纯剧情推进',
+        desc: '专注剧情、调查与群像张力，本轮保持克制不开启 NSFW',
       }),
       Object.freeze({
-        label: '纯剧情（关闭 NSFW）',
-        desc: '纯剧情推进，本轮不开启 NSFW',
+        label: '微甜 / 暧昧拉扯',
+        desc: '结合当前人物关系加入微妙情绪、近距离接触或暧昧试探，点到为止',
       }),
       Object.freeze({
-        label: '暧昧升温',
-        desc: '可加入暧昧拉扯与情绪升温，点到为止',
+        label: '氛围升温 / 界限试探',
+        desc: '顺势把人物间独处张力与情感/身体试探推高一步，制造擦枪走火契机',
       }),
       Object.freeze({
         label: '开启 NSFW',
-        desc: '本轮允许并自然推进 NSFW 内容（禁止 R18G）',
+        desc: '自然切入亲密互动或 NSFW 戏份推进关系（默认禁止 R18G）',
       }),
     ]),
   }),
@@ -89,7 +90,6 @@ export function cloneDirectorQuestions(source = DEFAULT_DIRECTOR_QUESTIONS) {
           return { label: fbSlot.label, desc: fbSlot.desc };
         }
         const label = typeof item.label === 'string' && item.label.trim() ? item.label.trim() : fbSlot.label;
-        // Allow empty desc explicitly (e.g. Q3 "随剧情自然发展")
         const desc = typeof item.desc === 'string' ? item.desc.trim() : fbSlot.desc;
         return { label, desc };
       }),
@@ -100,6 +100,7 @@ export function cloneDirectorQuestions(source = DEFAULT_DIRECTOR_QUESTIONS) {
 
 export const DEFAULT_SETTINGS = Object.freeze({
   mode: 'director',
+  directorGenSource: 'main-model',
   optionCount: 6,
   compatTailBlock: true,
   stripHistoryFromPrompt: true,
@@ -137,6 +138,9 @@ export function mergeSettings(saved) {
   return {
     ...base,
     mode: MODES.includes(base.mode) ? base.mode : DEFAULT_SETTINGS.mode,
+    directorGenSource: DIRECTOR_GEN_SOURCES.includes(base.directorGenSource)
+      ? base.directorGenSource
+      : DEFAULT_SETTINGS.directorGenSource,
     optionCount: clampOptionCount(base.optionCount),
     compatTailBlock: typeof base.compatTailBlock === 'boolean' ? base.compatTailBlock : DEFAULT_SETTINGS.compatTailBlock,
     stripHistoryFromPrompt:
@@ -204,9 +208,56 @@ export function parseOptionItems(rawInner) {
     .filter(Boolean);
 }
 
+export function parseStructuredDirectorInner(rawInner) {
+  if (typeof rawInner !== 'string' || !rawInner.trim()) {
+    return { isStructured: false, q1: [], q2: [], q3: [] };
+  }
+
+  const sectionRe = /(?:^|\r?\n)[ \t]*(?:\[|【)?\s*Q([123])\s*(?:\]|】)?[ \t]*[:：]?[ \t]*/gi;
+  const markers = [];
+  let match;
+  while ((match = sectionRe.exec(rawInner)) !== null) {
+    markers.push({
+      qNum: Number(match[1]),
+      start: match.index,
+      bodyStart: match.index + match[0].length,
+    });
+  }
+
+  if (markers.length === 0) {
+    return { isStructured: false, q1: parseOptionItems(rawInner), q2: [], q3: [] };
+  }
+
+  const sections = { q1: [], q2: [], q3: [] };
+  for (let i = 0; i < markers.length; i += 1) {
+    const cur = markers[i];
+    const nextStart = i + 1 < markers.length ? markers[i + 1].start : rawInner.length;
+    const chunk = rawInner.slice(cur.bodyStart, nextStart).trim();
+    const items = parseOptionItems(chunk);
+    const key = `q${cur.qNum}`;
+    if (items.length > 0) {
+      sections[key] = items;
+    }
+  }
+
+  return {
+    isStructured: sections.q1.length > 0 || sections.q2.length > 0 || sections.q3.length > 0,
+    q1: sections.q1,
+    q2: sections.q2,
+    q3: sections.q3,
+  };
+}
+
 export function extractDreamOptionBlock(text) {
   if (typeof text !== 'string' || !hasDreamOptionTag(text)) {
-    return { found: false, options: [], rawInner: '', normalizedRaw: '' };
+    return {
+      found: false,
+      isStructured: false,
+      options: [],
+      sections: { q1: [], q2: [], q3: [] },
+      rawInner: '',
+      normalizedRaw: '',
+    };
   }
   const normalized = normalizeDreamOptionTags(text);
   let lastInner = null;
@@ -224,13 +275,27 @@ export function extractDreamOptionBlock(text) {
   }
 
   if (lastInner === null) {
-    return { found: false, options: [], rawInner: '', normalizedRaw: normalized };
+    return {
+      found: false,
+      isStructured: false,
+      options: [],
+      sections: { q1: [], q2: [], q3: [] },
+      rawInner: '',
+      normalizedRaw: normalized,
+    };
   }
 
-  const options = parseOptionItems(lastInner);
+  const parsed = parseStructuredDirectorInner(lastInner);
+  const flatOptions = parsed.isStructured ? parsed.q1 : parseOptionItems(lastInner);
   return {
     found: true,
-    options,
+    isStructured: parsed.isStructured,
+    options: flatOptions,
+    sections: {
+      q1: parsed.q1,
+      q2: parsed.q2,
+      q3: parsed.q3,
+    },
     rawInner: lastInner.trim(),
     normalizedRaw: normalized,
   };
@@ -249,6 +314,14 @@ export function stripDreamOptionsForPrompt(text) {
     .trimEnd();
 }
 
+function appendSlotRules(lines, heading, qObj) {
+  lines.push(`${heading}（${qObj.title}）：`);
+  qObj.slots.forEach((slot, idx) => {
+    const ruleText = slot.desc ? `${slot.label}：${slot.desc}` : slot.label;
+    lines.push(`  ${idx + 1}. ${ruleText}`);
+  });
+}
+
 export function buildOptionPrompt(rawSettings) {
   const settings = mergeSettings(rawSettings);
   if (settings.mode === 'off') {
@@ -256,28 +329,33 @@ export function buildOptionPrompt(rawSettings) {
   }
 
   if (settings.mode === 'director') {
-    const q1 = settings.directorQuestions.q1;
+    // When user switches default generation to aux-api, main model does not need to emit <dream_option>.
+    if (settings.directorGenSource === 'aux-api') {
+      return '';
+    }
+
+    const qs = settings.directorQuestions;
     const lines = [
-      '# 群像流导演分镜选项生成规则',
-      `在正文之后，需要在<dream_option></dream_option>中围绕「${q1.title}」生成4个下一幕的群像视角与剧情走向选项，供用户以导演视角选择。`,
-      '四个槽位必须严格按用户当前的自定义偏好依次生成：',
+      '# 群像流导演问答台生成规则',
+      '在正文之后，需要在<dream_option></dream_option>中按[Q1]、[Q2]、[Q3]三段，结合当前剧情与已出场人物动态生成完整的互动问答选项。',
+      '三道题的各4个槽位必须严格按用户当前偏好依次生成：',
     ];
 
-    q1.slots.forEach((slot, idx) => {
-      const ruleText = slot.desc ? `${slot.label}：${slot.desc}` : slot.label;
-      lines.push(`${idx + 1}. ${ruleText}`);
-    });
+    appendSlotRules(lines, '[Q1] 视角与剧情走向（4条）', qs.q1);
+    appendSlotRules(lines, '[Q2] 拍法与叙事侧重点（4条）', qs.q2);
+    appendSlotRules(lines, '[Q3] 本轮 NSFW 与氛围倾向（4条）', qs.q3);
 
     lines.push('输出格式与约束：');
-    lines.push('- 每条选项必须以【具体视角或人物/阵营名】开头，后接15～45字的剧情走向与核心看点（只点出往哪推进，不提前剧透结局）。');
-    lines.push('- 走群像流，结合当前已出场人物、暗线或相关阵营灵活切换视角，不要4条全都围着主角转（除非上方槽位明确要求）。');
-    lines.push('- 每个选项之间使用`|`分隔符隔离，不要输出槽位编号或规则名称，共输出4个选项。');
+    lines.push('- [Q1]每条必须以【具体视角或人物/阵营名】开头，后接15～45字的剧情走向与核心看点（走群像流，避免4条全都围着主角转，除非上方槽位明确要求）。');
+    lines.push('- [Q2]每条结合当前剧情写一句15～38字的叙事拍法/切入焦点（保持视角适配，与任意Q1视角搭配都不矛盾）。');
+    lines.push('- [Q3]每条结合当前人物与气氛写一句15～38字的氛围/尺度选项（禁止R18G，除非用户提及）。');
+    lines.push('- 每段内4个选项用`|`分隔，不要输出槽位编号或规则标题，只保留简洁自然的选项正文，不要提前剧透结局。');
 
     if (settings.compatTailBlock) {
       lines.push(
         '- 仅在正常可游玩剧情回复末尾输出，放在正文标签（如</ta_zh>）及存档/状态/变量更新（如<UpdateVariable>）等尾块之外的最末位，不要包进正文标签内，也不要因此省略或打断变量更新。',
       );
-      lines.push('- 选项仅作为下一步候选导演分镜，不计入正文字数；若历史中残留旧选项，均视为未发生事件。');
+      lines.push('- 选项仅作为下一步候选导演指引，不计入正文字数；若历史中残留旧选项，均视为未发生事件。');
       lines.push('- 当用户输入包含【下轮导演指引】时，优先按其指定的视角、拍法与尺度倾向推进下一幕（允许切到配角视角独立叙事）。');
     }
 
@@ -290,7 +368,12 @@ export function buildOptionPrompt(rawSettings) {
     lines.push('- 输出示例：');
     lines.push('```');
     lines.push('<dream_option>');
+    lines.push('[Q1]');
     lines.push('【主角视角】……|【配角A·暗线】……|【配角B×配角C】……|【转场/群像】……');
+    lines.push('[Q2]');
+    lines.push('拍法选项1……|拍法选项2……|拍法选项3……|拍法选项4……');
+    lines.push('[Q3]');
+    lines.push('氛围选项1……|氛围选项2……|氛围选项3……|氛围选项4……');
     lines.push('</dream_option>');
     lines.push('```');
     return lines.join('\n');
@@ -340,47 +423,124 @@ export function buildOptionPrompt(rawSettings) {
   return lines.join('\n');
 }
 
+export function buildAuxDirectorGenerateMessages(rawSettings, recentContextSnippet) {
+  const settings = mergeSettings(rawSettings);
+  const qs = settings.directorQuestions;
+
+  const sys =
+    '你是群像互动小说的专属导演选项生成器。请严格根据提供的最近剧情片段和用户的 Q1/Q2/Q3 槽位偏好，为下一幕生成贴合当前人物、地点、伏笔与气氛的动态选项。只输出严格符合要求的 <dream_option> 块，不要输出任何前言、解释或额外正文。';
+
+  const lines = [];
+  if (typeof recentContextSnippet === 'string' && recentContextSnippet.trim()) {
+    lines.push(`【最近剧情片段】\n${recentContextSnippet.trim()}`);
+  }
+  lines.push('【用户当前的 Q1 / Q2 / Q3 槽位偏好】');
+  appendSlotRules(lines, '[Q1] 视角与剧情走向（4条）', qs.q1);
+  appendSlotRules(lines, '[Q2] 拍法与叙事侧重点（4条）', qs.q2);
+  appendSlotRules(lines, '[Q3] 本轮 NSFW 与氛围倾向（4条）', qs.q3);
+
+  const custom = settings.customRules.trim();
+  if (custom) {
+    lines.push(`【附加全局要求】\n${custom}`);
+  }
+
+  lines.push(
+    [
+      '【严格输出要求】',
+      '- [Q1]每条以【具体视角/人物名】开头，15～45字，贴合当前已出场角色与暗线；',
+      '- [Q2]每条15～38字，结合当前剧情写拍法/切入重心，且不与任意 Q1 视角矛盾；',
+      '- [Q3]每条15～38字，结合当前人物与气氛写尺度/氛围走向（禁止 R18G）；',
+      '- 每段内 4 条用 `|` 分隔，严格按以下格式输出（不要加 Markdown 代码块）：',
+      '<dream_option>',
+      '[Q1]',
+      '选项1|选项2|选项3|选项4',
+      '[Q2]',
+      '选项1|选项2|选项3|选项4',
+      '[Q3]',
+      '选项1|选项2|选项3|选项4',
+      '</dream_option>',
+    ].join('\n'),
+  );
+
+  return {
+    systemPrompt: sys,
+    userPrompt: lines.join('\n\n'),
+  };
+}
+
+export function parseAuxDirectorResponse(rawText) {
+  const cleaned = stripReasoningOutput(rawText);
+  if (!cleaned) {
+    throw new Error('额外模型返回内容为空');
+  }
+
+  // 1. Try <dream_option> wrapper
+  if (hasDreamOptionTag(cleaned)) {
+    const ext = extractDreamOptionBlock(cleaned);
+    if (ext.found && (ext.sections.q1.length > 0 || ext.sections.q2.length > 0 || ext.sections.q3.length > 0)) {
+      return ext.sections;
+    }
+  }
+
+  // 2. Try raw [Q1] / [Q2] / [Q3] without outer tag
+  const unwrapped = cleaned.replace(/^```[a-zA-Z]*\s*/i, '').replace(/\s*```$/i, '').trim();
+  const parsedSections = parseStructuredDirectorInner(unwrapped);
+  if (parsedSections.isStructured && parsedSections.q1.length > 0) {
+    return {
+      q1: parsedSections.q1,
+      q2: parsedSections.q2,
+      q3: parsedSections.q3,
+    };
+  }
+
+  // 3. Fallback JSON { q1: [...], q2: [...], q3: [...] }
+  const firstBrace = unwrapped.indexOf('{');
+  const lastBrace = unwrapped.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    try {
+      const obj = JSON.parse(unwrapped.slice(firstBrace, lastBrace + 1));
+      const toArr = v => (Array.isArray(v) ? v.map(x => String(x || '').trim()).filter(Boolean) : []);
+      const q1 = toArr(obj.q1 || obj.Q1);
+      const q2 = toArr(obj.q2 || obj.Q2);
+      const q3 = toArr(obj.q3 || obj.Q3);
+      if (q1.length > 0 || q2.length > 0 || q3.length > 0) {
+        return { q1, q2, q3 };
+      }
+    } catch (_err) {
+      // fall through
+    }
+  }
+
+  throw new Error('未能从额外模型返回中解析出 Q1 / Q2 / Q3 选项，请重试或更换模型');
+}
+
 export function assembleDirectorDirective({
   questions = DEFAULT_DIRECTOR_QUESTIONS,
   q1Text = '',
   q1Custom = '',
-  q2Slot = null,
+  q2Text = '',
   q2Custom = '',
-  q3Slot = null,
+  q3Text = '',
   q3Custom = '',
 } = {}) {
   const qs = cloneDirectorQuestions(questions);
   const parts = [];
 
-  const q1Main = String(q1Text || '').trim();
-  const q1Extra = String(q1Custom || '').trim();
-  if (q1Main && q1Extra) {
-    parts.push(`${qs.q1.title}：${q1Main}（补充：${q1Extra}）`);
-  } else if (q1Main) {
-    parts.push(`${qs.q1.title}：${q1Main}`);
-  } else if (q1Extra) {
-    parts.push(`${qs.q1.title}：${q1Extra}`);
-  }
-
-  const formatSlotSelection = (title, slot, custom) => {
-    const label = slot && typeof slot.label === 'string' ? slot.label.trim() : '';
-    const desc = slot && typeof slot.desc === 'string' ? slot.desc.trim() : '';
-    const extra = String(custom || '').trim();
-
-    if (label && desc) {
-      const main = `${label}（${desc}）`;
-      parts.push(extra ? `${title}：${main}；补充：${extra}` : `${title}：${main}`);
-    } else if (label && extra) {
-      parts.push(`${title}：${label}；补充：${extra}`);
+  const pushAnswer = (title, mainText, customText) => {
+    const main = String(mainText || '').trim();
+    const extra = String(customText || '').trim();
+    if (main && extra) {
+      parts.push(`${title}：${main}（补充：${extra}）`);
+    } else if (main) {
+      parts.push(`${title}：${main}`);
     } else if (extra) {
       parts.push(`${title}：${extra}`);
-    } else if (label && slot && slot._explicitEmit) {
-      parts.push(`${title}：${label}`);
     }
   };
 
-  formatSlotSelection(qs.q2.title, q2Slot, q2Custom);
-  formatSlotSelection(qs.q3.title, q3Slot, q3Custom);
+  pushAnswer(qs.q1.title, q1Text, q1Custom);
+  pushAnswer(qs.q2.title, q2Text, q2Custom);
+  pushAnswer(qs.q3.title, q3Text, q3Custom);
 
   if (parts.length === 0) return '';
   return `【下轮导演指引】\n${parts.join('\n')}`;
@@ -471,11 +631,8 @@ export function buildQuestionPolishMessages(directorQuestions, customPolishPromp
   const payload = cloneDirectorQuestions(directorQuestions);
 
   const userPrompt = [
-    '下面是我自定义的「群像导演台」Q1 / Q2 / Q3 问答规则配置：',
-    '- q1 是下一轮主AI生成4条带视角剧情走向选项的槽位要求；',
-    '- q2 和 q3 是我每轮在卡片上点选的侧重点与尺度/氛围选项。',
-    '请完整保留我对每个问题标题和每个槽位的核心意图与风格倾向（例如激进推进、暗线潜流、特定氛围、NSFW开关等），把它们润色成更明确、干练、主叙事AI容易严格执行的中文表达。',
-    '如果某个槽位的 desc 原本为空字符串（表示默认不干预），请保持为空字符串。',
+    '下面是我自定义的「群像导演台」Q1 / Q2 / Q3 问答规则配置（主AI和额外模型每轮都会按这三组槽位偏好动态生成具体剧情选项）：',
+    '请完整保留我对每个问题标题和每个槽位的核心意图与风格倾向（例如激进推进、暗线潜流、特定氛围、NSFW开关等），把它们润色成更明确、干练、AI容易严格执行的中文描述。',
     '必须严格返回合法 JSON，结构与输入完全一致（包含 q1、q2、q3，每个含 title 和长度4的 slots 数组，每项仅含 label 和 desc 字符串），不要输出任何额外文字或注释：',
     JSON.stringify(payload, null, 2),
   ].join('\n\n');

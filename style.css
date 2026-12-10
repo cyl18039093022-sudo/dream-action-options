@@ -142,11 +142,34 @@
   gap: 7px;
 }
 
+.dao-q-title-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .dao-q-title {
   font-size: 12.5px;
   font-weight: 600;
   color: var(--dao-muted);
   letter-spacing: 0.01em;
+}
+
+.dao-q-note {
+  font-size: 11px;
+  color: var(--dao-muted);
+  opacity: 0.8;
+}
+
+.dao-pill-refresh {
+  color: var(--dao-text);
+  border-color: color-mix(in srgb, var(--dao-accent) 55%, var(--dao-border));
+}
+
+.dao-panel--rescue {
+  padding: 9px 12px;
 }
 
 .dao-list {

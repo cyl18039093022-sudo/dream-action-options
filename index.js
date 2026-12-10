@@ -10,6 +10,8 @@ import {
   extractDreamOptionBlock,
   stripDreamOptionsForPrompt,
   buildOptionPrompt,
+  buildAuxDirectorGenerateMessages,
+  parseAuxDirectorResponse,
   assembleDirectorDirective,
   buildOpenAIChatUrl,
   buildOpenAIModelsUrl,
@@ -24,12 +26,15 @@ import {
 const PANEL_ATTR = 'data-dao-panel';
 const HIDDEN_CLASS = 'dao-hidden-raw';
 const SETTINGS_ROOT_ID = 'dao_settings_root';
+const METADATA_CACHE_KEY = 'dream_action_options_overrides';
+const MAX_CACHED_OVERRIDES = 40;
 
 let isActive = false;
-let isPolishingInternal = false;
+let isInternalAuxCall = false;
 let boundEvents = [];
 let renderTimer = null;
 let warnedMissingPromptApi = false;
+const inFlightRefreshKeys = new Set();
 
 function getContextSafe() {
   try {
@@ -88,27 +93,81 @@ function syncExtensionPrompt(forceClear = false) {
   }
 }
 
-function getRecentContextSnippet(maxChars = 900) {
+function getMessageCacheKey(mesId, msg) {
+  const swipeId = Number.isInteger(msg?.swipe_id) ? msg.swipe_id : 0;
+  return `${mesId}:${swipeId}`;
+}
+
+function readCachedOverride(mesId, msg) {
+  const ctx = getContextSafe();
+  const store = ctx?.chatMetadata?.[METADATA_CACHE_KEY];
+  if (!store || typeof store !== 'object') return null;
+  const entry = store[getMessageCacheKey(mesId, msg)];
+  if (!entry || typeof entry !== 'object') return null;
+  return entry;
+}
+
+async function writeCachedOverride(mesId, msg, sections) {
+  const ctx = getContextSafe();
+  if (!ctx || !ctx.chatMetadata || typeof ctx.chatMetadata !== 'object') return;
+  if (!ctx.chatMetadata[METADATA_CACHE_KEY] || typeof ctx.chatMetadata[METADATA_CACHE_KEY] !== 'object') {
+    ctx.chatMetadata[METADATA_CACHE_KEY] = {};
+  }
+  const store = ctx.chatMetadata[METADATA_CACHE_KEY];
+  const key = getMessageCacheKey(mesId, msg);
+  store[key] = {
+    q1: Array.isArray(sections.q1) ? sections.q1 : [],
+    q2: Array.isArray(sections.q2) ? sections.q2 : [],
+    q3: Array.isArray(sections.q3) ? sections.q3 : [],
+    source: 'aux-api',
+    updatedAt: Date.now(),
+  };
+
+  // Prune oldest entries to keep chatMetadata lightweight
+  const keys = Object.keys(store);
+  if (keys.length > MAX_CACHED_OVERRIDES) {
+    keys
+      .sort((a, b) => (store[a]?.updatedAt || 0) - (store[b]?.updatedAt || 0))
+      .slice(0, keys.length - MAX_CACHED_OVERRIDES)
+      .forEach(oldKey => {
+        delete store[oldKey];
+      });
+  }
+
+  try {
+    await ctx.saveMetadata?.();
+  } catch (error) {
+    console.warn('[DreamActionOptions] 保存导演台缓存失败', error);
+  }
+}
+
+function getContextSnippetUpTo(endMesId = null, maxMessages = 3, maxChars = 2200) {
   const ctx = getContextSafe();
   const chat = ctx?.chat;
   if (!Array.isArray(chat) || chat.length === 0) return '';
 
+  const startIdx =
+    Number.isInteger(endMesId) && endMesId >= 0 && endMesId < chat.length ? endMesId : chat.length - 1;
+
   const picked = [];
-  for (let i = chat.length - 1; i >= 0 && picked.length < 2; i -= 1) {
+  for (let i = startIdx; i >= 0 && picked.length < maxMessages; i -= 1) {
     const msg = chat[i];
     if (!msg || msg.is_system || typeof msg.mes !== 'string') continue;
     const cleaned = stripDreamOptionsForPrompt(msg.mes)
       .replace(/<(think|thinking|thought|cot|[a-zA-Z0-9_]+_cot)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
+      .replace(/<(?:ta|tw)_(?:plan|choices|record|hub|status|resolve|noise_pad)\b[^>]*>[\s\S]*?<\/(?:ta|tw)_[a-z_]+\s*>/gi, '')
+      .replace(/<UpdateVariable\b[^>]*>[\s\S]*?<\/UpdateVariable\s*>/gi, '')
       .replace(/<\/?(?:ta|tw)_[a-zA-Z0-9_:-]+\b[^>]*>/gi, '')
       .trim();
     if (!cleaned) continue;
     const roleLabel = msg.is_user ? '用户' : msg.name || '叙事';
-    picked.unshift(`[${roleLabel}] ${cleaned.slice(-Math.floor(maxChars / 2))}`);
+    const perLimit = Math.floor(maxChars / Math.max(1, maxMessages));
+    picked.unshift(`[${roleLabel}] ${cleaned.slice(-perLimit)}`);
   }
   return picked.join('\n\n').slice(-maxChars);
 }
 
-async function callPolishApi(systemPrompt, userPrompt, settings) {
+async function callAuxApi(systemPrompt, userPrompt, settings) {
   const cfg = mergeSettings(settings);
 
   if (cfg.apiMode === 'custom-openai') {
@@ -117,7 +176,7 @@ async function callPolishApi(systemPrompt, userPrompt, settings) {
       throw new Error('请先在扩展设置中填写副 API 地址（Base URL）');
     }
     if (!cfg.apiModel) {
-      throw new Error('请先在扩展设置中填写副 API 模型名称（Model）');
+      throw new Error('请先在扩展设置中填写或拉取选择副 API 模型名称');
     }
 
     const headers = { 'Content-Type': 'application/json' };
@@ -132,7 +191,7 @@ async function callPolishApi(systemPrompt, userPrompt, settings) {
         headers,
         body: JSON.stringify({
           model: cfg.apiModel,
-          temperature: 0.7,
+          temperature: 0.75,
           messages: [
             { role: 'system', content: systemPrompt },
             { role: 'user', content: userPrompt },
@@ -140,7 +199,7 @@ async function callPolishApi(systemPrompt, userPrompt, settings) {
         }),
       });
     } catch (_networkError) {
-      throw new Error('副 API 请求失败（可能是网络不可达或中转站未开启浏览器跨域 CORS，可改用“复用酒馆主 API”）');
+      throw new Error('额外模型请求失败（可能是网络不可达或中转站未开启浏览器跨域 CORS，可改用“复用酒馆主 API”）');
     }
 
     if (!response.ok) {
@@ -148,9 +207,9 @@ async function callPolishApi(systemPrompt, userPrompt, settings) {
       try {
         detail = (await response.text()).slice(0, 180);
       } catch (_err) {
-        // ignore body read error
+        // ignore
       }
-      throw new Error(`副 API 返回 HTTP ${response.status}${detail ? `：${detail}` : ''}`);
+      throw new Error(`额外模型返回 HTTP ${response.status}${detail ? `：${detail}` : ''}`);
     }
 
     const data = await response.json();
@@ -165,18 +224,18 @@ async function callPolishApi(systemPrompt, userPrompt, settings) {
     }
     const cleaned = stripReasoningOutput(text);
     if (!cleaned) {
-      throw new Error('副 API 返回内容为空');
+      throw new Error('额外模型返回内容为空');
     }
     return cleaned;
   }
 
-  // Default: reuse current SillyTavern connection via generateRaw
+  // Fallback: reuse current SillyTavern connection via generateRaw
   const ctx = getContextSafe();
   if (!ctx || typeof ctx.generateRaw !== 'function') {
-    throw new Error('当前酒馆上下文不支持 generateRaw，请在扩展设置切换到“自定义副 API”');
+    throw new Error('当前酒馆上下文不支持 generateRaw，请在扩展设置切换到“自定义 OpenAI 兼容副 API”');
   }
 
-  isPolishingInternal = true;
+  isInternalAuxCall = true;
   try {
     const result = await ctx.generateRaw({
       prompt: userPrompt,
@@ -189,7 +248,7 @@ async function callPolishApi(systemPrompt, userPrompt, settings) {
     }
     return cleaned;
   } finally {
-    isPolishingInternal = false;
+    isInternalAuxCall = false;
   }
 }
 
@@ -217,7 +276,7 @@ async function fetchAvailableModels(settings) {
     try {
       detail = (await response.text()).slice(0, 140);
     } catch (_err) {
-      // ignore body read error
+      // ignore
     }
     throw new Error(`拉取模型列表返回 HTTP ${response.status}${detail ? `：${detail}` : ''}`);
   }
@@ -228,6 +287,40 @@ async function fetchAvailableModels(settings) {
     throw new Error('接口已响应，但未解析到可用模型，请手动填写模型名称');
   }
   return models;
+}
+
+async function refreshDirectorOptionsForMessage(mesId, statusEl = null) {
+  const ctx = getContextSafe();
+  const msg = ctx?.chat?.[mesId];
+  if (!msg || msg.is_user || msg.is_system) {
+    throw new Error('未找到对应的 AI 回复楼层');
+  }
+
+  const cacheKey = getMessageCacheKey(mesId, msg);
+  if (inFlightRefreshKeys.has(cacheKey)) {
+    return null;
+  }
+
+  inFlightRefreshKeys.add(cacheKey);
+  try {
+    const settings = getSettings();
+    const channelHint =
+      settings.apiMode === 'custom-openai' && settings.apiModel
+        ? `额外模型（${settings.apiModel}）`
+        : '当前润色通道';
+    if (statusEl) {
+      showFeedback(statusEl, `正在调用${channelHint}重刷 Q1 / Q2 / Q3 选项...`, false, 0);
+    }
+    const snippet = getContextSnippetUpTo(mesId, 3, 2200);
+    const { systemPrompt, userPrompt } = buildAuxDirectorGenerateMessages(settings, snippet);
+    const raw = await callAuxApi(systemPrompt, userPrompt, settings);
+    const parsedSections = parseAuxDirectorResponse(raw);
+    await writeCachedOverride(mesId, msg, parsedSections);
+    renderAllMessages();
+    return parsedSections;
+  } finally {
+    inFlightRefreshKeys.delete(cacheKey);
+  }
 }
 
 function normalizeForCompare(str) {
@@ -253,6 +346,39 @@ function unwrapHiddenSpans(container) {
   });
 }
 
+function buildHiddenTargets(extracted) {
+  const exactSet = new Set();
+  const firstItems = [];
+
+  const addJoined = arr => {
+    if (!Array.isArray(arr) || arr.length === 0) return;
+    const joined = normalizeForCompare(arr.join('|'));
+    if (joined) exactSet.add(joined);
+    if (arr.length >= 2 && arr[0]) {
+      firstItems.push({ first: arr[0], joined });
+    }
+  };
+
+  if (extracted.rawInner) {
+    exactSet.add(normalizeForCompare(extracted.rawInner));
+    extracted.rawInner.split(/\r?\n/).forEach(line => {
+      const norm = normalizeForCompare(line);
+      if (norm && (norm.includes('|') || /^(?:\[|【)?Q[123](?:\]|】)?[:：]?$/i.test(norm))) {
+        exactSet.add(norm);
+      }
+    });
+  }
+
+  addJoined(extracted.options);
+  if (extracted.sections) {
+    addJoined(extracted.sections.q1);
+    addJoined(extracted.sections.q2);
+    addJoined(extracted.sections.q3);
+  }
+
+  return { exactSet, firstItems };
+}
+
 function hideRawOptionNodes(mesText, extracted) {
   if (!mesText || !extracted || !extracted.found) return;
 
@@ -260,11 +386,7 @@ function hideRawOptionNodes(mesText, extracted) {
     node.classList.add(HIDDEN_CLASS);
   });
 
-  const targetJoined = normalizeForCompare(extracted.options.join('|'));
-  const targetRaw = normalizeForCompare(extracted.rawInner);
-  const firstOpt = extracted.options[0] ? normalizeForCompare(extracted.options[0]) : '';
-  const lastOpt =
-    extracted.options.length > 1 ? normalizeForCompare(extracted.options[extracted.options.length - 1]) : '';
+  const { exactSet, firstItems } = buildHiddenTargets(extracted);
 
   const isWholeOptionText = text => {
     const norm = normalizeForCompare(text);
@@ -275,11 +397,36 @@ function hideRawOptionNodes(mesText, extracted) {
     ) {
       return true;
     }
-    if (norm === targetJoined || (targetRaw && norm === targetRaw)) {
-      return true;
-    }
-    const unfenced = norm.replace(/^```[a-zA-Z]*\s*/, '').replace(/\s*```$/, '').trim();
-    if (unfenced === targetJoined || (targetRaw && unfenced === targetRaw)) {
+    if (exactSet.has(norm)) return true;
+
+    const unfenced = norm
+      .replace(/^```[a-zA-Z]*\s*/, '')
+      .replace(/\s*```$/, '')
+      .replace(/^(?:\[|【)?Q[123](?:\]|】)?[:：]?\s*/i, '')
+      .trim();
+    if (unfenced && exactSet.has(unfenced)) return true;
+
+    // Multi-section combined paragraph (e.g. "[Q1] ... [Q2] ... [Q3] ...")
+    const stripMarkers = norm
+      .replace(/(?:\[|【)Q[123](?:\]|】)[:：]?/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (stripMarkers && exactSet.has(stripMarkers)) return true;
+
+    // Check if paragraph contains ONLY lines from exactSet / Q markers
+    const lines = String(text || '')
+      .split(/\r?\n/)
+      .map(l => normalizeForCompare(l))
+      .filter(Boolean);
+    if (
+      lines.length >= 2 &&
+      lines.every(
+        l =>
+          exactSet.has(l) ||
+          /^(?:\[|【)?Q[123](?:\]|】)?[:：]?$/i.test(l) ||
+          exactSet.has(l.replace(/^(?:\[|【)?Q[123](?:\]|】)?[:：]?\s*/i, '')),
+      )
+    ) {
       return true;
     }
     return false;
@@ -304,34 +451,43 @@ function hideRawOptionNodes(mesText, extracted) {
     textNodes.push(cur);
   }
 
+  const wrapSuffix = (tn, startIdx) => {
+    const wrapNode = tn.splitText(startIdx);
+    const span = document.createElement('span');
+    span.className = HIDDEN_CLASS;
+    span.dataset.daoWrapped = '1';
+    wrapNode.parentNode.insertBefore(span, wrapNode);
+    span.appendChild(wrapNode);
+  };
+
   for (let i = textNodes.length - 1; i >= 0; i -= 1) {
     const tn = textNodes[i];
     const val = tn.nodeValue || '';
-    if (!val.trim()) continue;
+    const trimmed = val.trim();
+    if (!trimmed) continue;
 
     const tagMatch = val.match(/(?:&lt;|＜|<)\s*\/?\s*dream_option\b[\s\S]*$/i);
     if (tagMatch && typeof tagMatch.index === 'number') {
-      const wrapNode = tn.splitText(tagMatch.index);
-      const span = document.createElement('span');
-      span.className = HIDDEN_CLASS;
-      span.dataset.daoWrapped = '1';
-      wrapNode.parentNode.insertBefore(span, wrapNode);
-      span.appendChild(wrapNode);
+      wrapSuffix(tn, tagMatch.index);
       continue;
     }
 
-    if (firstOpt && lastOpt && /[|｜]/.test(val)) {
-      const idx = val.indexOf(extracted.options[0]);
-      if (idx >= 0) {
-        const tail = val.slice(idx);
-        const normTail = normalizeForCompare(tail);
-        if (normTail === targetJoined || (targetRaw && normTail === targetRaw)) {
-          const wrapNode = tn.splitText(idx);
-          const span = document.createElement('span');
-          span.className = HIDDEN_CLASS;
-          span.dataset.daoWrapped = '1';
-          wrapNode.parentNode.insertBefore(span, wrapNode);
-          span.appendChild(wrapNode);
+    const norm = normalizeForCompare(trimmed);
+    if (exactSet.has(norm) || /^(?:\[|【)?Q[123](?:\]|】)?[:：]?$/i.test(norm)) {
+      wrapSuffix(tn, 0);
+      continue;
+    }
+
+    if (/[|｜]/.test(val)) {
+      for (const item of firstItems) {
+        const idx = val.indexOf(item.first);
+        if (idx >= 0) {
+          const tail = val.slice(idx);
+          const normTail = normalizeForCompare(tail);
+          if (normTail === item.joined || exactSet.has(normTail)) {
+            wrapSuffix(tn, idx);
+            break;
+          }
         }
       }
     }
@@ -366,7 +522,7 @@ function setTextareaValue(target, nextValue) {
   }
 }
 
-function showFeedback(statusEl, message, isError = false, durationMs = 2600) {
+function showFeedback(statusEl, message, isError = false, durationMs = 2800) {
   if (statusEl) {
     statusEl.textContent = message;
     statusEl.dataset.error = isError ? '1' : '0';
@@ -497,13 +653,8 @@ function createRuleEditorWidget({ onSaved, compact = false }) {
       btn.classList.toggle('is-active', btn.dataset.tab === activeTab);
     });
 
-    if (activeTab === 'q1') {
-      hintEl.textContent = '修改 Q1 会直接影响下一轮 AI 推荐给你的 4 条视角与剧情走向（保存后下一轮生效）。';
-    } else if (activeTab === 'q2') {
-      hintEl.textContent = '修改 Q2 会立即更新卡片上的拍法/侧重点按钮，并在勾选后发给主 AI。';
-    } else {
-      hintEl.textContent = '修改 Q3 会立即更新卡片上的尺度/氛围按钮（说明留空表示该项默认不额外干预）。';
-    }
+    hintEl.textContent =
+      '修改保存后：下一轮主模型会按你的新偏好生成；点卡片上的「🔄 重刷」可立刻调用额外模型按新偏好重出本轮选项。';
 
     fieldsHost.innerHTML = '';
     const qObj = draftQuestions[activeTab];
@@ -547,10 +698,7 @@ function createRuleEditorWidget({ onSaved, compact = false }) {
       const descInput = document.createElement('textarea');
       descInput.className = 'dao-textarea dao-textarea-sm';
       descInput.rows = 2;
-      descInput.placeholder =
-        activeTab === 'q1'
-          ? '填写希望 AI 按什么视角与风格推荐此项，例如：【主角视角】激进推进，主动挑起冲突…'
-          : '填写选中此项时发给 AI 的具体指引（留空表示默认不额外干预）';
+      descInput.placeholder = '填写希望 AI 按什么方向/风格动态生成此项…';
       descInput.value = slot.desc;
       descInput.addEventListener('input', () => {
         slot.desc = descInput.value;
@@ -584,13 +732,13 @@ function createRuleEditorWidget({ onSaved, compact = false }) {
     try {
       const settings = getSettings();
       const { systemPrompt, userPrompt } = buildQuestionPolishMessages(draftQuestions, settings.polishPrompt);
-      const raw = await callPolishApi(systemPrompt, userPrompt, settings);
+      const raw = await callAuxApi(systemPrompt, userPrompt, settings);
       const polished = parsePolishedQuestionsJson(raw, draftQuestions);
       previousBeforePolish = cloneDirectorQuestions(draftQuestions);
       draftQuestions = polished;
       undoBtn.hidden = false;
       renderFields();
-      showFeedback(statusEl, '润色完成！检查无误后点“保存生效”，不满意可点“撤销润色”。', false, 5000);
+      showFeedback(statusEl, '润色完成！点“保存生效”保存，不满意可点“撤销润色”。', false, 5000);
     } catch (error) {
       showFeedback(statusEl, error instanceof Error ? error.message : '润色失败', true, 5000);
     } finally {
@@ -614,7 +762,7 @@ function createRuleEditorWidget({ onSaved, compact = false }) {
     const next = saveSettings({ directorQuestions: normalized });
     syncExtensionPrompt();
     syncSettingsForm(next);
-    showFeedback(statusEl, '已保存！Q2/Q3 立即刷新，Q1 将从下一轮开始生效。');
+    showFeedback(statusEl, '已保存！点卡片上的「🔄 重刷」可立即按新规则重出本轮选项。', false, 4000);
     if (typeof onSaved === 'function') {
       onSaved(next);
     }
@@ -797,7 +945,77 @@ function buildClassicPanel(options, settings, mesId) {
   return panel;
 }
 
-function buildDirectorPanel(options, settings, mesId) {
+function buildQuestionCardSection({
+  qTag,
+  title,
+  items,
+  placeholder,
+  fallbackNote = '',
+  onSelectChange,
+  onCustomChange,
+}) {
+  const section = document.createElement('div');
+  section.className = 'dao-q-section';
+
+  const titleRow = document.createElement('div');
+  titleRow.className = 'dao-q-title-row';
+
+  const titleEl = document.createElement('div');
+  titleEl.className = 'dao-q-title';
+  titleEl.textContent = `${qTag} · ${title}`;
+  titleRow.appendChild(titleEl);
+
+  if (fallbackNote) {
+    const noteEl = document.createElement('span');
+    noteEl.className = 'dao-q-note';
+    noteEl.textContent = fallbackNote;
+    titleRow.appendChild(noteEl);
+  }
+
+  const list = document.createElement('div');
+  list.className = 'dao-list';
+
+  let selectedIdx = -1;
+  items.forEach((optText, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'dao-option';
+    btn.setAttribute('aria-pressed', 'false');
+
+    const num = document.createElement('span');
+    num.className = 'dao-option-index';
+    num.textContent = String(idx + 1);
+
+    const text = document.createElement('span');
+    text.className = 'dao-option-text';
+    text.textContent = optText;
+
+    btn.append(num, text);
+    btn.addEventListener('click', () => {
+      selectedIdx = selectedIdx === idx ? -1 : idx;
+      list.querySelectorAll('.dao-option').forEach((node, i) => {
+        const active = i === selectedIdx;
+        node.classList.toggle('is-selected', active);
+        node.setAttribute('aria-pressed', String(active));
+      });
+      onSelectChange(selectedIdx >= 0 ? items[selectedIdx] : '');
+    });
+    list.appendChild(btn);
+  });
+
+  const customInput = document.createElement('input');
+  customInput.type = 'text';
+  customInput.className = 'dao-input dao-q-custom';
+  customInput.placeholder = placeholder;
+  customInput.addEventListener('input', () => {
+    onCustomChange(customInput.value);
+  });
+
+  section.append(titleRow, list, customInput);
+  return section;
+}
+
+function buildDirectorPanel({ sections, isAuxOverride, settings, mesId, signature }) {
   const panel = document.createElement('section');
   panel.className = 'dao-panel dao-panel--director';
   panel.setAttribute(PANEL_ATTR, '1');
@@ -805,18 +1023,55 @@ function buildDirectorPanel(options, settings, mesId) {
   panel.dataset.mesId = String(mesId);
   panel.dataset.mode = 'director';
   panel.dataset.theme = settings.theme;
-  panel.dataset.signature = `director|${JSON.stringify(settings.directorQuestions)}|${options.join('\u0001')}`;
+  panel.dataset.signature = signature;
   if (settings.collapsed) panel.classList.add('is-collapsed');
 
+  const qs = settings.directorQuestions;
+  const q1Items = sections.q1 || [];
+  const hasDynamicQ2 = Array.isArray(sections.q2) && sections.q2.length > 0;
+  const hasDynamicQ3 = Array.isArray(sections.q3) && sections.q3.length > 0;
+
+  const formatStaticSlots = slots =>
+    slots.map(s => (s.desc ? `${s.label}：${s.desc}` : s.label));
+
+  const q2Items = hasDynamicQ2 ? sections.q2 : formatStaticSlots(qs.q2.slots);
+  const q3Items = hasDynamicQ3 ? sections.q3 : formatStaticSlots(qs.q3.slots);
+
   const state = {
-    q1Index: -1,
+    q1Text: '',
     q1Custom: '',
-    q2Index: -1,
+    q2Text: '',
     q2Custom: '',
-    q3Index: 0,
+    q3Text: '',
     q3Custom: '',
     draftBeforePolish: null,
   };
+
+  const statusEl = document.createElement('div');
+  statusEl.className = 'dao-status';
+  statusEl.setAttribute('role', 'status');
+  statusEl.setAttribute('aria-live', 'polite');
+  statusEl.hidden = true;
+
+  const refreshBtn = document.createElement('button');
+  refreshBtn.type = 'button';
+  refreshBtn.className = 'dao-pill dao-pill-refresh';
+  refreshBtn.title = '不重刷正文，调用额外模型按最新 Q1/Q2/Q3 规则重新生成本轮选项';
+  refreshBtn.textContent = '🔄 重刷';
+  refreshBtn.addEventListener('click', async () => {
+    if (refreshBtn.disabled) return;
+    refreshBtn.disabled = true;
+    const origText = refreshBtn.textContent;
+    refreshBtn.textContent = '重刷中...';
+    try {
+      await refreshDirectorOptionsForMessage(mesId, statusEl);
+    } catch (error) {
+      showFeedback(statusEl, error instanceof Error ? error.message : '重刷选项失败', true, 5000);
+    } finally {
+      refreshBtn.disabled = false;
+      refreshBtn.textContent = origText;
+    }
+  });
 
   const ruleToggleBtn = document.createElement('button');
   ruleToggleBtn.type = 'button';
@@ -825,19 +1080,13 @@ function buildDirectorPanel(options, settings, mesId) {
   ruleToggleBtn.textContent = '⚙ 规则';
   ruleToggleBtn.setAttribute('aria-expanded', 'false');
 
-  const header = buildHeaderBar('群像导演台', `${options.length} 线`, settings, [ruleToggleBtn]);
-
-  const statusEl = document.createElement('div');
-  statusEl.className = 'dao-status';
-  statusEl.setAttribute('role', 'status');
-  statusEl.setAttribute('aria-live', 'polite');
-  statusEl.hidden = true;
+  const badgeText = isAuxOverride ? '额外模型重刷' : `${q1Items.length} 线`;
+  const header = buildHeaderBar('群像导演台', badgeText, settings, [refreshBtn, ruleToggleBtn]);
 
   const body = document.createElement('div');
   body.className = 'dao-body';
   body.hidden = Boolean(settings.collapsed);
 
-  // Inline collapsible Q1/Q2/Q3 rule editor drawer
   const ruleDrawer = document.createElement('div');
   ruleDrawer.className = 'dao-rule-drawer';
   ruleDrawer.hidden = true;
@@ -859,13 +1108,10 @@ function buildDirectorPanel(options, settings, mesId) {
     }
   });
 
-  const qs = settings.directorQuestions;
-
-  // Draft box & updater
   const draftTextarea = document.createElement('textarea');
   draftTextarea.className = 'dao-textarea dao-draft-box';
   draftTextarea.rows = 4;
-  draftTextarea.placeholder = '点选上方 Q1 / Q2 / Q3 自动生成本轮推进指引，你也可以直接在这里增删修改…';
+  draftTextarea.placeholder = '点选上方 Q1 / Q2 / Q3 自动汇总本轮推进指引，你也可以直接在这里修改或点 AI 润色…';
 
   const undoDraftBtn = document.createElement('button');
   undoDraftBtn.type = 'button';
@@ -874,169 +1120,66 @@ function buildDirectorPanel(options, settings, mesId) {
   undoDraftBtn.hidden = true;
 
   function refreshDraftFromSelection() {
-    const curQs = getSettings().directorQuestions;
-    const q1Text = state.q1Index >= 0 ? options[state.q1Index] || '' : '';
-    const q2Slot = state.q2Index >= 0 ? curQs.q2.slots[state.q2Index] || null : null;
-    const rawQ3 = state.q3Index >= 0 ? curQs.q3.slots[state.q3Index] || null : null;
-    const q3Slot = rawQ3 && rawQ3.desc ? rawQ3 : null;
-
     draftTextarea.value = assembleDirectorDirective({
-      questions: curQs,
-      q1Text,
+      questions: getSettings().directorQuestions,
+      q1Text: state.q1Text,
       q1Custom: state.q1Custom,
-      q2Slot,
+      q2Text: state.q2Text,
       q2Custom: state.q2Custom,
-      q3Slot,
+      q3Text: state.q3Text,
       q3Custom: state.q3Custom,
     });
     state.draftBeforePolish = null;
     undoDraftBtn.hidden = true;
   }
 
-  // --- Q1 Section ---
-  const q1Section = document.createElement('div');
-  q1Section.className = 'dao-q-section';
-
-  const q1Title = document.createElement('div');
-  q1Title.className = 'dao-q-title';
-  q1Title.textContent = `Q1 · ${qs.q1.title}`;
-
-  const q1List = document.createElement('div');
-  q1List.className = 'dao-list';
-
-  options.forEach((optText, idx) => {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'dao-option';
-    btn.setAttribute('aria-pressed', 'false');
-
-    const num = document.createElement('span');
-    num.className = 'dao-option-index';
-    num.textContent = String(idx + 1);
-
-    const text = document.createElement('span');
-    text.className = 'dao-option-text';
-    text.textContent = optText;
-
-    btn.append(num, text);
-    btn.addEventListener('click', () => {
-      state.q1Index = state.q1Index === idx ? -1 : idx;
-      q1List.querySelectorAll('.dao-option').forEach((node, i) => {
-        const selected = i === state.q1Index;
-        node.classList.toggle('is-selected', selected);
-        node.setAttribute('aria-pressed', String(selected));
-      });
+  const q1Section = buildQuestionCardSection({
+    qTag: 'Q1',
+    title: qs.q1.title,
+    items: q1Items,
+    placeholder: '自定义视角或剧情走向（可选）',
+    onSelectChange: val => {
+      state.q1Text = val;
       refreshDraftFromSelection();
-    });
-    q1List.appendChild(btn);
-  });
-
-  const q1CustomInput = document.createElement('input');
-  q1CustomInput.type = 'text';
-  q1CustomInput.className = 'dao-input dao-q-custom';
-  q1CustomInput.placeholder = '自定义视角或剧情走向（可选，如：切到某配角，直接摊牌）';
-  q1CustomInput.addEventListener('input', () => {
-    state.q1Custom = q1CustomInput.value;
-    refreshDraftFromSelection();
-  });
-
-  q1Section.append(q1Title, q1List, q1CustomInput);
-
-  // --- Q2 Section ---
-  const q2Section = document.createElement('div');
-  q2Section.className = 'dao-q-section';
-
-  const q2Title = document.createElement('div');
-  q2Title.className = 'dao-q-title';
-  q2Title.textContent = `Q2 · ${qs.q2.title}`;
-
-  const q2Chips = document.createElement('div');
-  q2Chips.className = 'dao-chip-group';
-
-  const q2DescHint = document.createElement('div');
-  q2DescHint.className = 'dao-chip-hint';
-  q2DescHint.hidden = true;
-
-  qs.q2.slots.forEach((slot, idx) => {
-    const chip = document.createElement('button');
-    chip.type = 'button';
-    chip.className = 'dao-chip';
-    chip.textContent = slot.label;
-    chip.title = slot.desc || slot.label;
-    chip.setAttribute('aria-pressed', 'false');
-    chip.addEventListener('click', () => {
-      state.q2Index = state.q2Index === idx ? -1 : idx;
-      q2Chips.querySelectorAll('.dao-chip').forEach((node, i) => {
-        const selected = i === state.q2Index;
-        node.classList.toggle('is-selected', selected);
-        node.setAttribute('aria-pressed', String(selected));
-      });
-      if (state.q2Index >= 0 && slot.desc) {
-        q2DescHint.textContent = slot.desc;
-        q2DescHint.hidden = false;
-      } else {
-        q2DescHint.hidden = true;
-      }
+    },
+    onCustomChange: val => {
+      state.q1Custom = val;
       refreshDraftFromSelection();
-    });
-    q2Chips.appendChild(chip);
+    },
   });
 
-  const q2CustomInput = document.createElement('input');
-  q2CustomInput.type = 'text';
-  q2CustomInput.className = 'dao-input dao-q-custom';
-  q2CustomInput.placeholder = '补充拍法/节奏要求（可选）';
-  q2CustomInput.addEventListener('input', () => {
-    state.q2Custom = q2CustomInput.value;
-    refreshDraftFromSelection();
-  });
-
-  q2Section.append(q2Title, q2Chips, q2DescHint, q2CustomInput);
-
-  // --- Q3 Section ---
-  const q3Section = document.createElement('div');
-  q3Section.className = 'dao-q-section';
-
-  const q3Title = document.createElement('div');
-  q3Title.className = 'dao-q-title';
-  q3Title.textContent = `Q3 · ${qs.q3.title}`;
-
-  const q3Chips = document.createElement('div');
-  q3Chips.className = 'dao-chip-group';
-
-  qs.q3.slots.forEach((slot, idx) => {
-    const chip = document.createElement('button');
-    chip.type = 'button';
-    chip.className = 'dao-chip';
-    chip.textContent = slot.label;
-    chip.title = slot.desc || slot.label;
-    const initSelected = idx === state.q3Index;
-    chip.classList.toggle('is-selected', initSelected);
-    chip.setAttribute('aria-pressed', String(initSelected));
-    chip.addEventListener('click', () => {
-      state.q3Index = state.q3Index === idx ? -1 : idx;
-      q3Chips.querySelectorAll('.dao-chip').forEach((node, i) => {
-        const selected = i === state.q3Index;
-        node.classList.toggle('is-selected', selected);
-        node.setAttribute('aria-pressed', String(selected));
-      });
+  const q2Section = buildQuestionCardSection({
+    qTag: 'Q2',
+    title: qs.q2.title,
+    items: q2Items,
+    placeholder: '自定义拍法/侧重点（可选）',
+    fallbackNote: hasDynamicQ2 ? '' : '默认模板（点「🔄 重刷」可动态生成）',
+    onSelectChange: val => {
+      state.q2Text = val;
       refreshDraftFromSelection();
-    });
-    q3Chips.appendChild(chip);
+    },
+    onCustomChange: val => {
+      state.q2Custom = val;
+      refreshDraftFromSelection();
+    },
   });
 
-  const q3CustomInput = document.createElement('input');
-  q3CustomInput.type = 'text';
-  q3CustomInput.className = 'dao-input dao-q-custom';
-  q3CustomInput.placeholder = '补充 NSFW 或氛围偏好（可选，默认禁 R18G）';
-  q3CustomInput.addEventListener('input', () => {
-    state.q3Custom = q3CustomInput.value;
-    refreshDraftFromSelection();
+  const q3Section = buildQuestionCardSection({
+    qTag: 'Q3',
+    title: qs.q3.title,
+    items: q3Items,
+    placeholder: '补充 NSFW 或氛围偏好（可选，默认禁 R18G）',
+    fallbackNote: hasDynamicQ3 ? '' : '默认模板（点「🔄 重刷」可动态生成）',
+    onSelectChange: val => {
+      state.q3Text = val;
+      refreshDraftFromSelection();
+    },
+    onCustomChange: val => {
+      state.q3Custom = val;
+      refreshDraftFromSelection();
+    },
   });
 
-  q3Section.append(q3Title, q3Chips, q3CustomInput);
-
-  // --- Draft & Polish Action Area ---
   const draftSection = document.createElement('div');
   draftSection.className = 'dao-draft-section';
 
@@ -1066,13 +1209,13 @@ function buildDirectorPanel(options, settings, mesId) {
 
     try {
       const curSettings = getSettings();
-      const contextSnippet = curSettings.polishIncludeContext ? getRecentContextSnippet() : '';
+      const contextSnippet = curSettings.polishIncludeContext ? getContextSnippetUpTo(mesId, 2, 900) : '';
       const { systemPrompt, userPrompt } = buildDraftPolishMessages(
         rawDraft,
         contextSnippet,
         curSettings.polishPrompt,
       );
-      const polished = await callPolishApi(systemPrompt, userPrompt, curSettings);
+      const polished = await callAuxApi(systemPrompt, userPrompt, curSettings);
       state.draftBeforePolish = rawDraft;
       draftTextarea.value = polished;
       undoDraftBtn.hidden = false;
@@ -1118,6 +1261,50 @@ function buildDirectorPanel(options, settings, mesId) {
   return panel;
 }
 
+function buildEmptyRescueBar(mesId, settings, isBusy = false) {
+  const panel = document.createElement('section');
+  panel.className = 'dao-panel dao-panel--rescue';
+  panel.setAttribute(PANEL_ATTR, '1');
+  panel.dataset.mesId = String(mesId);
+  panel.dataset.mode = 'rescue';
+  panel.dataset.theme = settings.theme;
+  panel.dataset.signature = `rescue|${mesId}|${isBusy ? '1' : '0'}`;
+
+  const statusEl = document.createElement('div');
+  statusEl.className = 'dao-status';
+  statusEl.setAttribute('role', 'status');
+  statusEl.hidden = true;
+
+  const row = document.createElement('div');
+  row.className = 'dao-header';
+
+  const label = document.createElement('span');
+  label.className = 'dao-title';
+  label.textContent = isBusy ? '群像导演台 · 正在由额外模型生成...' : '群像导演台（本楼暂无选项）';
+
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'dao-pill dao-pill-refresh';
+  btn.textContent = isBusy ? '生成中...' : '🔄 用额外模型生成';
+  btn.disabled = isBusy;
+  btn.addEventListener('click', async () => {
+    if (btn.disabled) return;
+    btn.disabled = true;
+    btn.textContent = '生成中...';
+    try {
+      await refreshDirectorOptionsForMessage(mesId, statusEl);
+    } catch (error) {
+      showFeedback(statusEl, error instanceof Error ? error.message : '生成失败', true, 5000);
+      btn.disabled = false;
+      btn.textContent = '🔄 用额外模型生成';
+    }
+  });
+
+  row.append(label, btn);
+  panel.append(row, statusEl);
+  return panel;
+}
+
 function findLatestAiMessageIndex(chat) {
   if (!Array.isArray(chat)) return -1;
   for (let i = chat.length - 1; i >= 0; i -= 1) {
@@ -1127,6 +1314,15 @@ function findLatestAiMessageIndex(chat) {
     }
   }
   return -1;
+}
+
+function mountPanelIntoMessage(mesEl, mesText, panel) {
+  const mesBlock = mesEl.querySelector('.mes_block') || mesText.parentElement || mesEl;
+  if (mesText.parentElement === mesBlock) {
+    mesText.insertAdjacentElement('afterend', panel);
+  } else {
+    mesBlock.appendChild(panel);
+  }
 }
 
 function renderAllMessages() {
@@ -1152,39 +1348,74 @@ function renderAllMessages() {
     }
 
     const extracted = extractDreamOptionBlock(msg.mes || '');
-    if (!extracted.found || extracted.options.length === 0) {
-      if (existingPanel) existingPanel.remove();
-      return;
+    if (extracted.found) {
+      hideRawOptionNodes(mesText, extracted);
     }
 
-    hideRawOptionNodes(mesText, extracted);
+    const cached = readCachedOverride(mesId, msg);
+    const hasMainOptions = extracted.found && extracted.options.length > 0;
+    const hasCachedOptions = Boolean(cached && Array.isArray(cached.q1) && cached.q1.length > 0);
+    const isLatestAi = mesId === latestAiIdx;
 
-    const shouldShowPanel = !settings.onlyShowLatest || mesId === latestAiIdx;
+    const shouldShowPanel = !settings.onlyShowLatest || isLatestAi;
     if (!shouldShowPanel) {
       if (existingPanel) existingPanel.remove();
       return;
     }
 
-    const isDirector = settings.mode === 'director';
-    const nextSig = isDirector
-      ? `director|${JSON.stringify(settings.directorQuestions)}|${extracted.options.join('\u0001')}`
-      : `classic|${extracted.options.join('\u0001')}`;
+    if (settings.mode === 'director') {
+      if (!hasMainOptions && !hasCachedOptions) {
+        if (isLatestAi) {
+          const busy = inFlightRefreshKeys.has(getMessageCacheKey(mesId, msg));
+          const rescueSig = `rescue|${mesId}|${busy ? '1' : '0'}`;
+          if (existingPanel && existingPanel.dataset.signature === rescueSig) return;
+          if (existingPanel) existingPanel.remove();
+          mountPanelIntoMessage(mesEl, mesText, buildEmptyRescueBar(mesId, settings, busy));
+        } else if (existingPanel) {
+          existingPanel.remove();
+        }
+        return;
+      }
 
+      const activeSections = hasCachedOptions
+        ? { q1: cached.q1, q2: cached.q2 || [], q3: cached.q3 || [] }
+        : extracted.sections;
+
+      const sig = `director|${hasCachedOptions ? `aux:${cached.updatedAt}` : 'main'}|${JSON.stringify(
+        settings.directorQuestions,
+      )}|${JSON.stringify(activeSections)}`;
+
+      if (existingPanel && existingPanel.dataset.signature === sig) {
+        syncAllPanelSettings(settings);
+        return;
+      }
+
+      if (existingPanel) existingPanel.remove();
+      const panel = buildDirectorPanel({
+        sections: activeSections,
+        isAuxOverride: hasCachedOptions,
+        settings,
+        mesId,
+        signature: sig,
+      });
+      mountPanelIntoMessage(mesEl, mesText, panel);
+      return;
+    }
+
+    // Classic mode
+    if (!hasMainOptions) {
+      if (existingPanel) existingPanel.remove();
+      return;
+    }
+
+    const nextSig = `classic|${extracted.options.join('\u0001')}`;
     if (existingPanel && existingPanel.dataset.signature === nextSig) {
       syncAllPanelSettings(settings);
       return;
     }
 
     if (existingPanel) existingPanel.remove();
-    const panel = isDirector
-      ? buildDirectorPanel(extracted.options, settings, mesId)
-      : buildClassicPanel(extracted.options, settings, mesId);
-    const mesBlock = mesEl.querySelector('.mes_block') || mesText.parentElement || mesEl;
-    if (mesText.parentElement === mesBlock) {
-      mesText.insertAdjacentElement('afterend', panel);
-    } else {
-      mesBlock.appendChild(panel);
-    }
+    mountPanelIntoMessage(mesEl, mesText, buildClassicPanel(extracted.options, settings, mesId));
   });
 }
 
@@ -1211,6 +1442,7 @@ function syncSettingsForm(settings) {
   };
 
   setVal('dao_mode', settings.mode);
+  setVal('dao_director_source', settings.directorGenSource);
   setVal('dao_option_count', settings.optionCount);
   setVal('dao_theme', settings.theme);
   setVal('dao_input_mode', settings.inputMode);
@@ -1225,6 +1457,10 @@ function syncSettingsForm(settings) {
   setChecked('dao_compat_tail', settings.compatTailBlock);
   setChecked('dao_polish_context', settings.polishIncludeContext);
 
+  const sourceWrap = root.querySelector('#dao_director_source_wrap');
+  if (sourceWrap) {
+    sourceWrap.hidden = settings.mode !== 'director';
+  }
   const countRow = root.querySelector('#dao_option_count_wrap');
   if (countRow) {
     countRow.hidden = settings.mode === 'director' || settings.mode === 'off';
@@ -1264,10 +1500,18 @@ function mountSettingsPanel() {
         <div class="dao-setting-row">
           <label for="dao_mode">工作模式</label>
           <select id="dao_mode" class="text_pole">
-            <option value="director">群像导演台（Q1/Q2/Q3 可编辑问答 + AI 润色）</option>
-            <option value="nsfw">经典梦境选项 · NSFW 推进（6 项一键点选）</option>
+            <option value="director">群像导演台（Q1/Q2/Q3 全动态文字块 + 可编辑 + 重刷/润色）</option>
+            <option value="nsfw">经典梦境选项 · NSFW 推进（一键点选）</option>
             <option value="normal">经典梦境选项 · 正常推进</option>
             <option value="off">关闭（不注入规则）</option>
+          </select>
+        </div>
+
+        <div class="dao-setting-row" id="dao_director_source_wrap">
+          <label for="dao_director_source">每轮默认选项生成来源</label>
+          <select id="dao_director_source" class="text_pole">
+            <option value="main-model">主模型顺带生成（推荐：吃完整世界书；点「🔄 重刷」调用下方额外模型）</option>
+            <option value="aux-api">额外模型每轮独立生成（主模型不写选项，正文完自动调下方模型）</option>
           </select>
         </div>
 
@@ -1314,17 +1558,17 @@ function mountSettingsPanel() {
         </div>
 
         <hr class="sysHR" />
-        <div class="dao-section-heading">Q1 / Q2 / Q3 自定义编辑面板（聊天卡片里点「⚙ 规则」也可直改）</div>
+        <div class="dao-section-heading">Q1 / Q2 / Q3 自定义编辑面板（聊天卡片点「⚙ 规则」也可直改）</div>
         <div id="dao_settings_rule_editor_host"></div>
 
         <hr class="sysHR" />
-        <div class="dao-section-heading">✨ AI 润色 API 配置</div>
+        <div class="dao-section-heading">🔄 重刷选项 & ✨ AI 润色 · 额外模型 API 配置</div>
 
         <div class="dao-setting-row">
-          <label for="dao_api_mode">润色接口通道</label>
+          <label for="dao_api_mode">额外模型 / 润色通道</label>
           <select id="dao_api_mode" class="text_pole">
             <option value="reuse-st">复用酒馆当前主 API（免填 Key、无跨域问题）</option>
-            <option value="custom-openai">自定义 OpenAI 兼容副 API（可用高速便宜小模型）</option>
+            <option value="custom-openai">自定义 OpenAI 兼容副 API（用于重刷选项与 AI 润色）</option>
           </select>
         </div>
 
@@ -1363,7 +1607,7 @@ function mountSettingsPanel() {
         <div id="dao_api_test_status" class="dao-status" role="status" hidden></div>
 
         <div class="dao-setting-actions">
-          <button id="dao_test_api_btn" type="button" class="menu_button">测试润色 API</button>
+          <button id="dao_test_api_btn" type="button" class="menu_button">测试额外模型 API</button>
           <button id="dao_reset_btn" type="button" class="menu_button">全部恢复默认</button>
         </div>
       </div>
@@ -1392,7 +1636,7 @@ function mountSettingsPanel() {
       const next = saveSettings({ [key]: transform(el.value) });
       syncExtensionPrompt();
       syncAllPanelSettings(next);
-      if (id === 'dao_mode' || id === 'dao_api_mode') {
+      if (id === 'dao_mode' || id === 'dao_api_mode' || id === 'dao_director_source') {
         syncSettingsForm(next);
       }
       scheduleRender(10);
@@ -1411,6 +1655,7 @@ function mountSettingsPanel() {
   };
 
   onFieldChange('dao_mode', 'mode');
+  onFieldChange('dao_director_source', 'directorGenSource');
   onFieldChange('dao_theme', 'theme');
   onFieldChange('dao_input_mode', 'inputMode');
   onFieldChange('dao_option_count', 'optionCount', 'change', v => {
@@ -1512,7 +1757,7 @@ function mountSettingsPanel() {
       showFeedback(testStatus, '正在发送测试请求...', false, 0);
       try {
         const cur = getSettings();
-        const reply = await callPolishApi(
+        const reply = await callAuxApi(
           '你是连接测试助手，只需简短回复“连接正常”。',
           '请回复“连接正常”。',
           cur,
@@ -1534,7 +1779,7 @@ function mountSettingsPanel() {
       const next = saveSettings({
         ...DEFAULT_SETTINGS,
         directorQuestions: cloneDirectorQuestions(DEFAULT_DIRECTOR_QUESTIONS),
-        // Preserve API credentials so user does not lose their entered key on accidental reset
+        apiMode: cur.apiMode,
         apiBaseUrl: cur.apiBaseUrl,
         apiKey: cur.apiKey,
         apiModel: cur.apiModel,
@@ -1546,6 +1791,33 @@ function mountSettingsPanel() {
       showFeedback(testStatus, '已恢复默认规则与外观（已保留已填副 API 凭据）');
     });
   }
+}
+
+function handleGenerationEnded() {
+  scheduleRender(60);
+
+  if (!isActive || isInternalAuxCall) return;
+  const settings = getSettings();
+  if (settings.mode !== 'director' || settings.directorGenSource !== 'aux-api') return;
+
+  const ctx = getContextSafe();
+  const chat = ctx?.chat;
+  const latestIdx = findLatestAiMessageIndex(chat);
+  if (latestIdx < 0) return;
+
+  const msg = chat[latestIdx];
+  const extracted = extractDreamOptionBlock(msg?.mes || '');
+  if (extracted.found && extracted.options.length > 0) return;
+  if (readCachedOverride(latestIdx, msg)) return;
+
+  setTimeout(() => {
+    if (!isActive) return;
+    renderAllMessages();
+    refreshDirectorOptionsForMessage(latestIdx).catch(error => {
+      console.warn('[DreamActionOptions] 自动由额外模型生成导演台失败', error);
+      renderAllMessages();
+    });
+  }, 150);
 }
 
 function registerEvents() {
@@ -1579,7 +1851,7 @@ function registerEvents() {
   subscribe('MESSAGE_EDITED', onRenderTrigger);
   subscribe('MESSAGE_DELETED', onRenderTrigger);
   subscribe('MORE_MESSAGES_LOADED', onRenderTrigger);
-  subscribe('GENERATION_ENDED', onRenderTrigger);
+  subscribe('GENERATION_ENDED', handleGenerationEnded);
   subscribe('CHAT_CHANGED', onChatChanged);
 }
 
@@ -1638,7 +1910,7 @@ function unmount() {
 }
 
 globalThis.DreamActionOptions_interceptGeneration = async function (chat, _contextSize, _abort, type) {
-  if (!isActive || isPolishingInternal) return;
+  if (!isActive || isInternalAuxCall) return;
 
   const settings = getSettings();
 
