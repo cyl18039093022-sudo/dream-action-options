@@ -1,0 +1,17 @@
+{
+  "display_name": "梦境行动选项 (Dream Action Options)",
+  "loading_order": 120,
+  "js": "index.js",
+  "css": "style.css",
+  "author": "Dream Action Options",
+  "version": "1.0.0",
+  "auto_update": false,
+  "minimum_client_version": "1.14.0",
+  "generate_interceptor": "DreamActionOptions_interceptGeneration",
+  "hooks": {
+    "activate": "onActivate",
+    "enable": "onEnable",
+    "disable": "onDisable",
+    "clean": "onClean"
+  }
+}

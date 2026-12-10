@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "minimum": {
+    "sillytavern": "1.14.0",
+    "tavernHelper": null
+  },
+  "requirements": [
+    {
+      "id": "host-context",
+      "owner": "sillytavern",
+      "symbol": "SillyTavern.getContext",
+      "required": true,
+      "fallback": null
+    },
+    {
+      "id": "extension-prompt-injection",
+      "owner": "sillytavern",
+      "symbol": "SillyTavern.getContext().setExtensionPrompt",
+      "required": false,
+      "fallback": "Logs a warning once and keeps rendering existing <dream_option> blocks without automatic prompt injection."
+    },
+    {
+      "id": "lifecycle-hooks",
+      "owner": "sillytavern",
+      "symbol": "manifest.hooks",
+      "required": false,
+      "fallback": "Falls back to idempotent DOM-ready initialization on SillyTavern 1.14–1.16 (hot disable requires reload on those versions)."
+    }
+  ]
+}
