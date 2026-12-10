@@ -498,6 +498,29 @@
   border: 1px solid var(--SmartThemeBorderColor, rgba(160, 160, 175, 0.25));
 }
 
+.dao-model-input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dao-model-input-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.dao-fetch-models-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.dao-model-picker-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+}
+
 .dao-checkbox-row {
   display: flex;
   align-items: flex-start;

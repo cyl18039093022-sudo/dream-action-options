@@ -12,6 +12,8 @@ import {
   buildOptionPrompt,
   assembleDirectorDirective,
   buildOpenAIChatUrl,
+  buildOpenAIModelsUrl,
+  parseModelListResponse,
   stripReasoningOutput,
   buildDraftPolishMessages,
   buildQuestionPolishMessages,
@@ -189,6 +191,43 @@ async function callPolishApi(systemPrompt, userPrompt, settings) {
   } finally {
     isPolishingInternal = false;
   }
+}
+
+async function fetchAvailableModels(settings) {
+  const cfg = mergeSettings(settings);
+  const url = buildOpenAIModelsUrl(cfg.apiBaseUrl);
+  if (!url) {
+    throw new Error('请先填写副 API 地址（Base URL）');
+  }
+
+  const headers = {};
+  if (cfg.apiKey && cfg.apiKey.trim()) {
+    headers.Authorization = `Bearer ${cfg.apiKey.trim()}`;
+  }
+
+  let response;
+  try {
+    response = await fetch(url, { method: 'GET', headers });
+  } catch (_networkError) {
+    throw new Error('拉取模型列表失败（可能是网络不通或中转站未开浏览器跨域 CORS，可继续手动填写模型名）');
+  }
+
+  if (!response.ok) {
+    let detail = '';
+    try {
+      detail = (await response.text()).slice(0, 140);
+    } catch (_err) {
+      // ignore body read error
+    }
+    throw new Error(`拉取模型列表返回 HTTP ${response.status}${detail ? `：${detail}` : ''}`);
+  }
+
+  const payload = await response.json();
+  const models = parseModelListResponse(payload);
+  if (models.length === 0) {
+    throw new Error('接口已响应，但未解析到可用模型，请手动填写模型名称');
+  }
+  return models;
 }
 
 function normalizeForCompare(str) {
@@ -1299,8 +1338,15 @@ function mountSettingsPanel() {
             <input id="dao_api_key" class="text_pole" type="password" autocomplete="off" placeholder="sk-..." />
           </div>
           <div class="dao-setting-row">
-            <label for="dao_api_model">模型名称（Model）</label>
-            <input id="dao_api_model" class="text_pole" type="text" placeholder="例如：gpt-4o-mini / deepseek-chat / gemini-2.5-flash" />
+            <label for="dao_api_model">模型名称（支持拉取选取，也可手动填写）</label>
+            <div class="dao-model-input-row">
+              <input id="dao_api_model" class="text_pole" type="text" placeholder="例如：gpt-4o-mini / deepseek-chat / gemini-2.5-flash" />
+              <button id="dao_fetch_models_btn" type="button" class="menu_button dao-fetch-models-btn">拉取模型</button>
+            </div>
+            <div id="dao_model_picker_wrap" class="dao-model-picker-wrap" hidden>
+              <input id="dao_model_filter" class="text_pole" type="text" placeholder="输入关键词筛选模型（如 flash / deepseek / claude）" />
+              <select id="dao_api_model_select" class="text_pole"></select>
+            </div>
           </div>
         </div>
 
@@ -1387,6 +1433,76 @@ function mountSettingsPanel() {
 
   const testBtn = root.querySelector('#dao_test_api_btn');
   const testStatus = root.querySelector('#dao_api_test_status');
+  const fetchModelsBtn = root.querySelector('#dao_fetch_models_btn');
+  const modelPickerWrap = root.querySelector('#dao_model_picker_wrap');
+  const modelFilterInput = root.querySelector('#dao_model_filter');
+  const modelSelect = root.querySelector('#dao_api_model_select');
+  const modelInput = root.querySelector('#dao_api_model');
+  let fetchedModels = [];
+
+  function renderModelSelectOptions(filterText = '') {
+    if (!modelSelect) return;
+    const kw = String(filterText || '').trim().toLowerCase();
+    const list = kw ? fetchedModels.filter(id => id.toLowerCase().includes(kw)) : fetchedModels;
+    const currentModel = getSettings().apiModel;
+
+    modelSelect.innerHTML = '';
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent =
+      list.length > 0
+        ? `—— 请选择模型（共 ${list.length}${kw ? ` / ${fetchedModels.length}` : ''} 个）——`
+        : '—— 没有匹配的模型 ——';
+    modelSelect.appendChild(placeholder);
+
+    list.forEach(id => {
+      const opt = document.createElement('option');
+      opt.value = id;
+      opt.textContent = id;
+      if (id === currentModel) opt.selected = true;
+      modelSelect.appendChild(opt);
+    });
+  }
+
+  if (modelFilterInput) {
+    modelFilterInput.addEventListener('input', () => {
+      renderModelSelectOptions(modelFilterInput.value);
+    });
+  }
+
+  if (modelSelect) {
+    modelSelect.addEventListener('change', () => {
+      const picked = modelSelect.value;
+      if (!picked) return;
+      if (modelInput) modelInput.value = picked;
+      saveSettings({ apiModel: picked });
+      showFeedback(testStatus, `已选择模型：${picked}`);
+    });
+  }
+
+  if (fetchModelsBtn) {
+    fetchModelsBtn.addEventListener('click', async () => {
+      if (fetchModelsBtn.disabled) return;
+      fetchModelsBtn.disabled = true;
+      const orig = fetchModelsBtn.textContent;
+      fetchModelsBtn.textContent = '拉取中...';
+      showFeedback(testStatus, '正在从副 API 拉取模型列表...', false, 0);
+      try {
+        const cur = getSettings();
+        fetchedModels = await fetchAvailableModels(cur);
+        if (modelPickerWrap) modelPickerWrap.hidden = false;
+        if (modelFilterInput) modelFilterInput.value = '';
+        renderModelSelectOptions('');
+        showFeedback(testStatus, `拉取成功，共 ${fetchedModels.length} 个模型，可在下方下拉框选择`, false, 5000);
+      } catch (error) {
+        showFeedback(testStatus, error instanceof Error ? error.message : '拉取模型失败', true, 6000);
+      } finally {
+        fetchModelsBtn.disabled = false;
+        fetchModelsBtn.textContent = orig;
+      }
+    });
+  }
+
   if (testBtn) {
     testBtn.addEventListener('click', async () => {
       if (testBtn.disabled) return;

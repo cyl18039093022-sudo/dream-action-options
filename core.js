@@ -395,6 +395,45 @@ export function buildOpenAIChatUrl(baseUrl) {
   return `${clean}/v1/chat/completions`;
 }
 
+export function buildOpenAIModelsUrl(baseUrl) {
+  const raw = String(baseUrl || '').trim();
+  if (!raw) return '';
+  const clean = raw.replace(/\/+$/, '').replace(/\/chat\/completions$/i, '');
+  if (/\/models$/i.test(clean)) return clean;
+  if (/\/v\d+$/i.test(clean)) return `${clean}/models`;
+  return `${clean}/v1/models`;
+}
+
+export function parseModelListResponse(payload) {
+  if (!payload || typeof payload !== 'object') return [];
+  const rawList = Array.isArray(payload.data)
+    ? payload.data
+    : Array.isArray(payload.models)
+      ? payload.models
+      : Array.isArray(payload)
+        ? payload
+        : [];
+
+  const seen = new Set();
+  const ids = [];
+  for (const item of rawList) {
+    let id = '';
+    if (typeof item === 'string') {
+      id = item.trim();
+    } else if (item && typeof item === 'object') {
+      id = String(item.id || item.name || item.model || '').trim();
+      if (id.startsWith('models/')) {
+        id = id.slice('models/'.length);
+      }
+    }
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      ids.push(id);
+    }
+  }
+  return ids.sort((a, b) => a.localeCompare(b));
+}
+
 export function stripReasoningOutput(text) {
   if (typeof text !== 'string') return '';
   return text
