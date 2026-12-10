@@ -12,11 +12,13 @@ import {
   buildOptionPrompt,
   buildAuxDirectorGenerateMessages,
   parseAuxDirectorResponse,
+  formatPovCountLabel,
   assembleDirectorDirective,
   buildOpenAIChatUrl,
   buildOpenAIModelsUrl,
   parseModelListResponse,
   stripReasoningOutput,
+  extractDirectorCotOutput,
   buildDraftPolishMessages,
   buildQuestionPolishMessages,
   parsePolishedQuestionsJson,
@@ -167,7 +169,7 @@ function getContextSnippetUpTo(endMesId = null, maxMessages = 3, maxChars = 2200
   return picked.join('\n\n').slice(-maxChars);
 }
 
-async function callAuxApi(systemPrompt, userPrompt, settings) {
+async function callAuxApi(systemPrompt, userPrompt, settings, { keepReasoning = false } = {}) {
   const cfg = mergeSettings(settings);
 
   if (cfg.apiMode === 'custom-openai') {
@@ -222,11 +224,11 @@ async function callAuxApi(systemPrompt, userPrompt, settings) {
         .map(part => (typeof part === 'string' ? part : part?.text || ''))
         .join('');
     }
-    const cleaned = stripReasoningOutput(text);
-    if (!cleaned) {
+    const output = keepReasoning ? String(text || '').trim() : stripReasoningOutput(text);
+    if (!output) {
       throw new Error('额外模型返回内容为空');
     }
-    return cleaned;
+    return output;
   }
 
   // Fallback: reuse current SillyTavern connection via generateRaw
@@ -242,11 +244,12 @@ async function callAuxApi(systemPrompt, userPrompt, settings) {
       systemPrompt,
       quietToLoud: false,
     });
-    const cleaned = stripReasoningOutput(typeof result === 'string' ? result : String(result || ''));
-    if (!cleaned) {
+    const rawStr = typeof result === 'string' ? result : String(result || '');
+    const output = keepReasoning ? rawStr.trim() : stripReasoningOutput(rawStr);
+    if (!output) {
       throw new Error('主 API 返回内容为空');
     }
-    return cleaned;
+    return output;
   } finally {
     isInternalAuxCall = false;
   }
@@ -606,9 +609,9 @@ function createRuleEditorWidget({ onSaved, compact = false }) {
   tabsBar.className = 'dao-editor-tabs';
 
   const tabMeta = [
-    { key: 'q1', label: 'Q1 视角与走向' },
-    { key: 'q2', label: 'Q2 拍法与侧重' },
-    { key: 'q3', label: 'Q3 NSFW/氛围' },
+    { key: 'q1', label: 'Q1 镜头(4)' },
+    { key: 'q2', label: 'Q2 方向(5)' },
+    { key: 'q3', label: 'Q3 烈度(4)' },
   ];
 
   const hintEl = document.createElement('div');
@@ -951,6 +954,7 @@ function buildQuestionCardSection({
   items,
   placeholder,
   fallbackNote = '',
+  multiSelect = false,
   onSelectChange,
   onCustomChange,
 }) {
@@ -965,6 +969,13 @@ function buildQuestionCardSection({
   titleEl.textContent = `${qTag} · ${title}`;
   titleRow.appendChild(titleEl);
 
+  const selBadge = document.createElement('span');
+  selBadge.className = 'dao-q-sel-badge';
+  selBadge.hidden = true;
+  if (multiSelect) {
+    titleRow.appendChild(selBadge);
+  }
+
   if (fallbackNote) {
     const noteEl = document.createElement('span');
     noteEl.className = 'dao-q-note';
@@ -975,7 +986,7 @@ function buildQuestionCardSection({
   const list = document.createElement('div');
   list.className = 'dao-list';
 
-  let selectedIdx = -1;
+  let selectedIndices = [];
   items.forEach((optText, idx) => {
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -992,13 +1003,34 @@ function buildQuestionCardSection({
 
     btn.append(num, text);
     btn.addEventListener('click', () => {
-      selectedIdx = selectedIdx === idx ? -1 : idx;
+      if (multiSelect) {
+        const pos = selectedIndices.indexOf(idx);
+        if (pos >= 0) {
+          selectedIndices.splice(pos, 1);
+        } else {
+          selectedIndices.push(idx);
+        }
+      } else {
+        selectedIndices = selectedIndices[0] === idx ? [] : [idx];
+      }
+
       list.querySelectorAll('.dao-option').forEach((node, i) => {
-        const active = i === selectedIdx;
+        const active = selectedIndices.includes(i);
         node.classList.toggle('is-selected', active);
         node.setAttribute('aria-pressed', String(active));
       });
-      onSelectChange(selectedIdx >= 0 ? items[selectedIdx] : '');
+
+      if (multiSelect) {
+        if (selectedIndices.length > 0) {
+          selBadge.textContent = `已选 ${selectedIndices.length} · ${formatPovCountLabel(selectedIndices.length)}`;
+          selBadge.hidden = false;
+        } else {
+          selBadge.hidden = true;
+        }
+        onSelectChange(selectedIndices.map(i => items[i]));
+      } else {
+        onSelectChange(selectedIndices.length > 0 ? items[selectedIndices[0]] : '');
+      }
     });
     list.appendChild(btn);
   });
@@ -1038,7 +1070,7 @@ function buildDirectorPanel({ sections, isAuxOverride, settings, mesId, signatur
   const q3Items = hasDynamicQ3 ? sections.q3 : formatStaticSlots(qs.q3.slots);
 
   const state = {
-    q1Text: '',
+    q1Items: [],
     q1Custom: '',
     q2Text: '',
     q2Custom: '',
@@ -1116,30 +1148,64 @@ function buildDirectorPanel({ sections, isAuxOverride, settings, mesId, signatur
   const undoDraftBtn = document.createElement('button');
   undoDraftBtn.type = 'button';
   undoDraftBtn.className = 'dao-btn';
-  undoDraftBtn.textContent = '撤销润色';
+  undoDraftBtn.textContent = '撤销规划';
   undoDraftBtn.hidden = true;
 
+  const cotWrap = document.createElement('div');
+  cotWrap.className = 'dao-cot-wrap';
+  cotWrap.hidden = true;
+
+  const cotToggleBtn = document.createElement('button');
+  cotToggleBtn.type = 'button';
+  cotToggleBtn.className = 'dao-cot-toggle';
+  cotToggleBtn.setAttribute('aria-expanded', 'false');
+  cotToggleBtn.textContent = '查看小导演思路 ▾';
+
+  const cotBox = document.createElement('pre');
+  cotBox.className = 'dao-cot-box';
+  cotBox.hidden = true;
+
+  cotToggleBtn.addEventListener('click', () => {
+    const nextOpen = cotBox.hidden;
+    cotBox.hidden = !nextOpen;
+    cotToggleBtn.setAttribute('aria-expanded', String(nextOpen));
+    cotToggleBtn.textContent = nextOpen ? '收起小导演思路 ▴' : '查看小导演思路 ▾';
+  });
+  cotWrap.append(cotToggleBtn, cotBox);
+
+  function resetCotView() {
+    cotBox.textContent = '';
+    cotBox.hidden = true;
+    cotToggleBtn.setAttribute('aria-expanded', 'false');
+    cotToggleBtn.textContent = '查看小导演思路 ▾';
+    cotWrap.hidden = true;
+  }
+
   function refreshDraftFromSelection() {
+    const curSettings = getSettings();
     draftTextarea.value = assembleDirectorDirective({
-      questions: getSettings().directorQuestions,
-      q1Text: state.q1Text,
+      questions: curSettings.directorQuestions,
+      q1Items: state.q1Items,
       q1Custom: state.q1Custom,
       q2Text: state.q2Text,
       q2Custom: state.q2Custom,
       q3Text: state.q3Text,
       q3Custom: state.q3Custom,
+      decentralizeUser: curSettings.decentralizeUser,
     });
     state.draftBeforePolish = null;
     undoDraftBtn.hidden = true;
+    resetCotView();
   }
 
   const q1Section = buildQuestionCardSection({
     qTag: 'Q1',
     title: qs.q1.title,
     items: q1Items,
-    placeholder: '自定义视角或剧情走向（可选）',
-    onSelectChange: val => {
-      state.q1Text = val;
+    placeholder: '补充其他角色视角（可选，支持上面多选叠加双/三视角）',
+    multiSelect: true,
+    onSelectChange: vals => {
+      state.q1Items = Array.isArray(vals) ? vals : [];
       refreshDraftFromSelection();
     },
     onCustomChange: val => {
@@ -1152,8 +1218,9 @@ function buildDirectorPanel({ sections, isAuxOverride, settings, mesId, signatur
     qTag: 'Q2',
     title: qs.q2.title,
     items: q2Items,
-    placeholder: '自定义拍法/侧重点（可选）',
+    placeholder: '自定义本轮推进方向（可选）',
     fallbackNote: hasDynamicQ2 ? '' : '默认模板（点「🔄 重刷」可动态生成）',
+    multiSelect: false,
     onSelectChange: val => {
       state.q2Text = val;
       refreshDraftFromSelection();
@@ -1168,8 +1235,9 @@ function buildDirectorPanel({ sections, isAuxOverride, settings, mesId, signatur
     qTag: 'Q3',
     title: qs.q3.title,
     items: q3Items,
-    placeholder: '补充 NSFW 或氛围偏好（可选，默认禁 R18G）',
+    placeholder: '补充 NSFW 烈度或细节偏好（可选，不选即纯剧情）',
     fallbackNote: hasDynamicQ3 ? '' : '默认模板（点「🔄 重刷」可动态生成）',
+    multiSelect: false,
     onSelectChange: val => {
       state.q3Text = val;
       refreshDraftFromSelection();
@@ -1185,7 +1253,7 @@ function buildDirectorPanel({ sections, isAuxOverride, settings, mesId, signatur
 
   const draftHeader = document.createElement('div');
   draftHeader.className = 'dao-q-title';
-  draftHeader.textContent = '本轮推进内容（可直接修改或 AI 润色）';
+  draftHeader.textContent = '本轮推进内容（可直接修改，或点「✨ AI 导演规划」完善分镜）';
 
   const draftActions = document.createElement('div');
   draftActions.className = 'dao-draft-actions';
@@ -1193,35 +1261,49 @@ function buildDirectorPanel({ sections, isAuxOverride, settings, mesId, signatur
   const polishDraftBtn = document.createElement('button');
   polishDraftBtn.type = 'button';
   polishDraftBtn.className = 'dao-btn dao-btn-accent';
-  polishDraftBtn.textContent = '✨ AI 润色';
+  polishDraftBtn.textContent = '✨ AI 导演规划';
 
   polishDraftBtn.addEventListener('click', async () => {
     const rawDraft = draftTextarea.value.trim();
     if (!rawDraft) {
-      showFeedback(statusEl, '请先点选上方选项或在草稿框写几句想法再润色', true);
+      showFeedback(statusEl, '请先点选上方 Q1/Q2/Q3 或在草稿框写几句想法再规划', true);
       return;
     }
     if (polishDraftBtn.disabled) return;
     polishDraftBtn.disabled = true;
     const origLabel = polishDraftBtn.textContent;
-    polishDraftBtn.textContent = '润色中...';
-    showFeedback(statusEl, '正在调用 AI 润色推进内容...', false, 0);
+    polishDraftBtn.textContent = '规划中...';
+    showFeedback(statusEl, '小导演正在结合最近剧情规划本轮分镜...', false, 0);
 
     try {
       const curSettings = getSettings();
-      const contextSnippet = curSettings.polishIncludeContext ? getContextSnippetUpTo(mesId, 2, 900) : '';
+      const contextSnippet = curSettings.polishIncludeContext ? getContextSnippetUpTo(mesId, 3, 1800) : '';
       const { systemPrompt, userPrompt } = buildDraftPolishMessages(
         rawDraft,
         contextSnippet,
         curSettings.polishPrompt,
+        { decentralizeUser: curSettings.decentralizeUser },
       );
-      const polished = await callAuxApi(systemPrompt, userPrompt, curSettings);
+      const rawOutput = await callAuxApi(systemPrompt, userPrompt, curSettings, { keepReasoning: true });
+      const { cot, directive } = extractDirectorCotOutput(rawOutput);
+      if (!directive) {
+        throw new Error('小导演未输出有效的分镜正文，请重试');
+      }
       state.draftBeforePolish = rawDraft;
-      draftTextarea.value = polished;
+      draftTextarea.value = directive;
       undoDraftBtn.hidden = false;
-      showFeedback(statusEl, '润色完成！可直接修改或点发送');
+      if (cot) {
+        cotBox.textContent = cot;
+        cotBox.hidden = true;
+        cotToggleBtn.setAttribute('aria-expanded', 'false');
+        cotToggleBtn.textContent = '查看小导演思路 ▾';
+        cotWrap.hidden = false;
+      } else {
+        resetCotView();
+      }
+      showFeedback(statusEl, '分镜规划完成！可直接微调或发送');
     } catch (error) {
-      showFeedback(statusEl, error instanceof Error ? error.message : '润色失败', true, 5000);
+      showFeedback(statusEl, error instanceof Error ? error.message : '导演规划失败', true, 5000);
     } finally {
       polishDraftBtn.disabled = false;
       polishDraftBtn.textContent = origLabel;
@@ -1233,7 +1315,8 @@ function buildDirectorPanel({ sections, isAuxOverride, settings, mesId, signatur
     draftTextarea.value = state.draftBeforePolish;
     state.draftBeforePolish = null;
     undoDraftBtn.hidden = true;
-    showFeedback(statusEl, '已撤销润色');
+    resetCotView();
+    showFeedback(statusEl, '已撤销规划');
   });
 
   const sendPrimaryBtn = document.createElement('button');
@@ -1254,7 +1337,7 @@ function buildDirectorPanel({ sections, isAuxOverride, settings, mesId, signatur
   });
 
   draftActions.append(polishDraftBtn, undoDraftBtn, sendPrimaryBtn);
-  draftSection.append(draftHeader, draftTextarea, draftActions);
+  draftSection.append(draftHeader, cotWrap, draftTextarea, draftActions);
 
   body.append(ruleDrawer, q1Section, q2Section, q3Section, draftSection);
   panel.append(header, statusEl, body);
@@ -1455,6 +1538,7 @@ function syncSettingsForm(settings) {
   setChecked('dao_only_latest', settings.onlyShowLatest);
   setChecked('dao_strip_history', settings.stripHistoryFromPrompt);
   setChecked('dao_compat_tail', settings.compatTailBlock);
+  setChecked('dao_decentralize_user', settings.decentralizeUser);
   setChecked('dao_polish_context', settings.polishIncludeContext);
 
   const sourceWrap = root.querySelector('#dao_director_source_wrap');
@@ -1552,6 +1636,11 @@ function mountSettingsPanel() {
           <span>兼容 TRANS-AM 等带尾块预设（约束选项排在正文/存档/变量更新之后）</span>
         </label>
 
+        <label class="dao-checkbox-row" for="dao_decentralize_user">
+          <input id="dao_decentralize_user" type="checkbox" />
+          <span>群像去主角中心化护栏（{{user}} 不在所选视角时允许退居幕后，不强行出场抢戏）</span>
+        </label>
+
         <div class="dao-setting-row">
           <label for="dao_custom_rules">附加全局规则（可选，留空即按上方配置）</label>
           <textarea id="dao_custom_rules" class="text_pole" rows="2" placeholder="例如：每条控制在30字以内；偏好暗黑悬疑基调"></textarea>
@@ -1596,17 +1685,18 @@ function mountSettingsPanel() {
 
         <label class="dao-checkbox-row" for="dao_polish_context">
           <input id="dao_polish_context" type="checkbox" />
-          <span>润色本轮推进草稿时，自动附带最近 2 楼剧情摘要以贴合人名与上下文</span>
+          <span>小导演规划分镜时，自动附带最近 3 楼剧情摘要以核对地点、人名与情绪</span>
         </label>
 
         <div class="dao-setting-row">
-          <label for="dao_polish_prompt">润色系统提示词（可自定义润色风格）</label>
-          <textarea id="dao_polish_prompt" class="text_pole" rows="3"></textarea>
+          <label for="dao_polish_prompt">小导演思维链与规划提示词（可随时自定义思考步骤与留白字数）</label>
+          <textarea id="dao_polish_prompt" class="text_pole" rows="6"></textarea>
         </div>
 
         <div id="dao_api_test_status" class="dao-status" role="status" hidden></div>
 
         <div class="dao-setting-actions">
+          <button id="dao_reset_cot_btn" type="button" class="menu_button">恢复默认思维链</button>
           <button id="dao_test_api_btn" type="button" class="menu_button">测试额外模型 API</button>
           <button id="dao_reset_btn" type="button" class="menu_button">全部恢复默认</button>
         </div>
@@ -1674,6 +1764,7 @@ function mountSettingsPanel() {
   onCheckChange('dao_only_latest', 'onlyShowLatest');
   onCheckChange('dao_strip_history', 'stripHistoryFromPrompt');
   onCheckChange('dao_compat_tail', 'compatTailBlock');
+  onCheckChange('dao_decentralize_user', 'decentralizeUser');
   onCheckChange('dao_polish_context', 'polishIncludeContext');
 
   const testBtn = root.querySelector('#dao_test_api_btn');
@@ -1769,6 +1860,15 @@ function mountSettingsPanel() {
         testBtn.disabled = false;
         testBtn.textContent = orig;
       }
+    });
+  }
+
+  const resetCotBtn = root.querySelector('#dao_reset_cot_btn');
+  if (resetCotBtn) {
+    resetCotBtn.addEventListener('click', () => {
+      const next = saveSettings({ polishPrompt: DEFAULT_POLISH_PROMPT });
+      syncSettingsForm(next);
+      showFeedback(testStatus, '已恢复默认小导演思维链提示词');
     });
   }
 

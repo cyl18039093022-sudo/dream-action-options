@@ -163,6 +163,15 @@
   opacity: 0.8;
 }
 
+.dao-q-sel-badge {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--dao-accent);
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--dao-accent) 16%, transparent);
+}
+
 .dao-pill-refresh {
   color: var(--dao-text);
   border-color: color-mix(in srgb, var(--dao-accent) 55%, var(--dao-border));
@@ -318,7 +327,54 @@
 }
 
 .dao-draft-box {
-  min-height: 82px;
+  min-height: 88px;
+}
+
+.dao-cot-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dao-cot-toggle {
+  align-self: flex-start;
+  appearance: none;
+  border: 1px dashed var(--dao-border);
+  background: var(--dao-pill-bg);
+  color: var(--dao-muted);
+  border-radius: 7px;
+  padding: 4px 10px;
+  min-height: 28px;
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.dao-cot-toggle:hover,
+.dao-cot-toggle:focus-visible {
+  color: var(--dao-text);
+  border-color: var(--dao-accent);
+  outline: none;
+}
+
+.dao-cot-box {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 180px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  border-radius: 8px;
+  border: 1px solid var(--dao-border);
+  background: color-mix(in srgb, var(--dao-bg) 88%, black 8%);
+  color: var(--dao-muted);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.dao-panel[data-theme="light"] .dao-cot-box {
+  background: #f0f2f6;
 }
 
 .dao-draft-actions,
