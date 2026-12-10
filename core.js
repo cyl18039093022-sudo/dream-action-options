@@ -9,23 +9,23 @@ export const DIRECTOR_GEN_SOURCES = Object.freeze(['main-model', 'aux-api']);
 
 export const DEFAULT_DIRECTOR_QUESTIONS = Object.freeze({
   q1: Object.freeze({
-    title: '下一幕镜头给谁？（可多选叠加视角）',
+    title: '下一幕视角与行动/台词（可多选叠加视角）',
     slots: Object.freeze([
       Object.freeze({
         label: '核心角色 A',
-        desc: '聚焦当前核心角色视角，简述此刻状态',
+        desc: '【核心角色视角】结合当前处境给出该角色下一步具体行动或一句有戏的候选台词',
       }),
       Object.freeze({
         label: '关联角色 B',
-        desc: '切到另一位同伴或支线角色视角，简述此刻动向',
+        desc: '【同伴/支线视角】切到另一位关联角色，给出其当前处境下的具体行动或台词',
       }),
       Object.freeze({
         label: '反派视角',
-        desc: '切到反派或幕后势力视角，简述此刻动向',
+        desc: '【反派/幕后视角】切到敌对人物或幕后势力，给出其谋划、试探、动向或台词',
       }),
       Object.freeze({
         label: '上帝群像',
-        desc: '正反派多方俯瞰 / 群像交错视角',
+        desc: '【上帝/多方群像】俯瞰正反派多方动向或关键局势变化的群像推进',
       }),
     ]),
   }),
@@ -33,29 +33,29 @@ export const DEFAULT_DIRECTOR_QUESTIONS = Object.freeze({
     title: '这一幕的推进方向？',
     slots: Object.freeze([
       Object.freeze({
-        label: '【单视角 · 顺势推进】',
+        label: '单视角 · 顺势推进',
         desc: '顺着眼前的行动、对话或原计划自然往前推一步',
       }),
       Object.freeze({
-        label: '【单视角 · 谨慎试探】',
+        label: '单视角 · 谨慎试探',
         desc: '先缓半步，侧重观察、试探、收集情报、布防或留后手',
       }),
       Object.freeze({
-        label: '【单视角 · 激进破局】',
+        label: '单视角 · 激进破局',
         desc: '主动加码或冒险出手，直接施压、摊牌、突进或先发制人',
       }),
       Object.freeze({
-        label: '【多视角 · 平行信息差】',
+        label: '多视角 · 平行信息差',
         desc: '同一时间多方分头推进，利用“角色互不知情但读者全看见”的信息差拉满张力',
       }),
       Object.freeze({
-        label: '【多视角 · 推进节点】',
+        label: '多视角 · 推进节点',
         desc: '顺势推进时间或切入下一阶段，同步交代正反派多条线的最新进展与局势变化',
       }),
     ]),
   }),
   q3: Object.freeze({
-    title: '本轮 NSFW 烈度倾向？（不选即纯剧情）',
+    title: '本轮 NSFW 烈度？（不选即纯剧情）',
     slots: Object.freeze([
       Object.freeze({
         label: '一档 · 轻度擦边',
@@ -66,11 +66,11 @@ export const DEFAULT_DIRECTOR_QUESTIONS = Object.freeze({
         desc: '进入正常尺度的实质性爱与基础亲密互动，节奏自然',
       }),
       Object.freeze({
-        label: '三档 · 烈度升级 / 玩法加码',
+        label: '三档 · 烈度升级',
         desc: '明显加重性爱刺激强度与玩法层次（如转换体位、进阶玩法、多点感官叠加与更强烈的身体失控反应）',
       }),
       Object.freeze({
-        label: '四档 · 极限强刺激 / 玩法拉满',
+        label: '四档 · 极限拉满',
         desc: '彻底放开尺度，推进高冲击深度玩法、持续感官过载与极限情欲释放',
       }),
     ]),
@@ -80,17 +80,39 @@ export const DEFAULT_DIRECTOR_QUESTIONS = Object.freeze({
 const LEGACY_POLISH_PROMPTS = new Set([
   '你是群像小说互动导演助手。请把用户提供的粗糙想法、Q1/Q2/Q3槽位规则或推进草稿润色得更清晰、具体、有画面感且便于主叙事AI准确执行。保持用户的核心意图与风格偏好（如激进、慢热、暗线、整活等）不变，不擅自剧透结局，不添加多余寒暄或解释，只输出润色后的结果。',
   '你是群像小说互动导演助手。请把用户提供的粗糙想法、Q1/Q2/Q3槽位规则或推进草稿润色得更清晰、具体、有画面感且便于主叙事AI准确执行。保持用户的核心意图与风格偏好（如激进、慢热、暗线、多视角等）不变，不擅自剧透结局，不添加多余寒暄或解释，只输出润色后的结果。',
+  [
+    '你是群像互动小说的「小导演分镜规划助手」。你的任务是把用户勾选的 Q1（视角）、Q2（推进方向）、Q3（NSFW 烈度，未选则纯剧情）及补充想法，结合最近剧情整合为一份精炼、有戏且留白充足的【下轮导演分镜】，交给主叙事 AI 去扩写正文。',
+    '',
+    '在输出最终分镜前，必须先在 <director_cot>...</director_cot> 中依次完成以下 3 步简短思考：',
+    '1. 现场核对：确认最近剧情里的地点、在场人物、情绪状态与立场（若要求去主角中心化且用户主角不在所选视角内，绝不硬拉其出场）。',
+    '2. 三区融合：整合单/双/多视角切镜顺序（若多视角需安排自然转场）、本轮推进姿态/信息差，以及所选 NSFW 烈度与玩法升级点（未选 Q3 则保持纯剧情）。',
+    '3. 留白校准：只规划 1～2 个关键行动节拍，最多附 1～2 句贴人设的引子台词或细节抓手；严禁代写完整正文，严禁写死角色最终反应或结局，正文留给主模型发挥。',
+    '',
+    '思考结束后，在 </director_cot> 之后直接输出干净的【下轮导演分镜】纯文本（整体控制在 100～200 字，不要加 Markdown 代码块，不要写多余寒暄或解释）。',
+  ].join('\n'),
+  [
+    '你是群像互动小说的「小导演分镜规划助手」。用户已经选定了本轮要拍的 Q1（具体角色视角与行动/台词）、可选的 Q2（推进方向/剪辑姿态）与可选的 Q3（NSFW 烈度，未选则纯剧情）。你的任务是结合最近剧情，把它们整合成一份精炼、有戏且留白充足的【下轮导演分镜】，交给主叙事 AI 扩写正文。',
+    '',
+    '在输出最终分镜前，必须先在 <director_cot>...</director_cot> 中依次完成以下 3 步简短思考：',
+    '1. 锁定镜头：严格以用户选中的 Q1 角色与所在场景为唯一出发点，核对人物状态与位置；绝不把未选中的其他人物或场景硬塞进来制造冲突（若开启去主角中心化且用户主角不在所选视角内，绝不硬拉其出场）。',
+    '2. 姿态与烈度落地：将用户勾选的 Q2（单视角顺势/谨慎/激进，或多视角平行信息差/推进节点）与 Q3（性爱烈度与玩法升级，未选则纯剧情）自然落到所选 Q1 人物身上；多视角时安排好切镜顺序。',
+    '3. 留白校准：适度完善 1～2 个关键行动节拍与最多 1～2 句贴人设的引子台词；严禁代写完整正文、严禁写死角色最终反应或结局，正文空间留给主模型。',
+    '',
+    '思考结束后，在 </director_cot> 之后直接输出干净的【下轮导演分镜】纯文本（整体控制在 100～200 字，不要加 Markdown 代码块，不要写多余寒暄或解释）。',
+  ].join('\n'),
 ]);
 
 export const DEFAULT_POLISH_PROMPT = [
-  '你是群像互动小说的「小导演分镜规划助手」。你的任务是把用户勾选的 Q1（视角）、Q2（推进方向）、Q3（NSFW 烈度，未选则纯剧情）及补充想法，结合最近剧情整合为一份精炼、有戏且留白充足的【下轮导演分镜】，交给主叙事 AI 去扩写正文。',
+  '你是一名专业群像剧与互动电影导演，负责把用户选定的 Q1（镜头视角与行动/台词）、可选 Q2（推进姿态或剪辑结构）、可选 Q3（NSFW 烈度，未选即纯剧情）及补充想法，结合最近剧情统筹成一份专业、有画面感且留白克制的【下轮导演分镜】，交给主叙事 AI 扩写正文。',
   '',
-  '在输出最终分镜前，必须先在 <director_cot>...</director_cot> 中依次完成以下 3 步简短思考：',
-  '1. 现场核对：确认最近剧情里的地点、在场人物、情绪状态与立场（若要求去主角中心化且用户主角不在所选视角内，绝不硬拉其出场）。',
-  '2. 三区融合：整合单/双/多视角切镜顺序（若多视角需安排自然转场）、本轮推进姿态/信息差，以及所选 NSFW 烈度与玩法升级点（未选 Q3 则保持纯剧情）。',
-  '3. 留白校准：只规划 1～2 个关键行动节拍，最多附 1～2 句贴人设的引子台词或细节抓手；严禁代写完整正文，严禁写死角色最终反应或结局，正文留给主模型发挥。',
+  '在输出最终分镜前，必须先在 <director_cot>...</director_cot> 内依次完成以下 5 步专业导演思考：',
+  '1. 现场与镜头锁定：核对最近剧情的时间、地点、人物位置与潜台词；严格锁定用户选中的 Q1 视角与人物，绝不把未选中的角色或场景硬塞进来制造冲突（若开启去主角中心化且用户主角不在所选镜头内，保持其退居幕后）。',
+  '2. 剪辑结构与节奏定调：按 Q2 确立戏眼——单视角明确「起手姿态 → 关键施压/试探点 → 阶段转折」；多视角设计「各线切镜顺序、时间关系、信息差或蒙太奇对照点」，避免各写各的散架感。',
+  '3. 按线分流 NSFW 烈度：未选 Q3 则全程纯剧情；若选了 Q3，先判断哪条线处于亲密/暧昧/高危语境，把所选性爱烈度与玩法升级精准落到该线，严禁将正在正常日常或工作中的另一条线强行拗进 NSFW——反而要利用两条线的冷暖/昼夜反差放大平行剪辑张力（若用户在补充中点名具体角色，则严格按点名执行）。',
+  '4. 戏眼与台词锚点：为每条选中镜头提炼 1 个具象视觉或动作抓手（神态、光影、道具、肢体细节）以及 1～2 句贴人设、带潜台词的切入台词或冲突钩子，拒绝空泛形容词。',
+  '5. 专业留白红线：你交付的是“拍摄分镜”，不是成稿小说——只定镜头怎么切、节拍怎么推、悬念停在哪；严禁代写完整正文，严禁写死角色的最终反应与结局，把文笔与情绪余韵留给主叙事模型。',
   '',
-  '思考结束后，在 </director_cot> 之后直接输出干净的【下轮导演分镜】纯文本（整体控制在 100～200 字，不要加 Markdown 代码块，不要写多余寒暄或解释）。',
+  '思考结束后，在 </director_cot> 之后直接输出结构清晰的【下轮导演分镜】纯文本（单视角约 220～350 字，多视角可至 320～450 字；按「镜头与剪辑 / 核心节拍 / 氛围与尺度落点 / 留白收口」组织；不要加 Markdown 代码块，不要写多余寒暄或解释）。',
 ].join('\n');
 
 export function cloneDirectorQuestions(source = DEFAULT_DIRECTOR_QUESTIONS) {
@@ -357,30 +379,20 @@ export function buildOptionPrompt(rawSettings) {
 
     const qs = settings.directorQuestions;
     const q1N = qs.q1.slots.length;
-    const q2N = qs.q2.slots.length;
-    const q3N = qs.q3.slots.length;
 
     const lines = [
-      '# 群像流导演问答台生成规则',
-      '在正文之后，需要在<dream_option></dream_option>中按[Q1]、[Q2]、[Q3]三段，结合当前剧情与已出场/暗线人物动态生成互动选项。',
-      '三道题必须严格按用户当前槽位配置依次生成：',
+      '# 群像流导演视角与行动选项生成规则',
+      `在正文之后，需要在<dream_option></dream_option>中生成${q1N}个下一幕的群像视角候选行动或台词选项，供用户单选或多选叠加视角。`,
+      '四个槽位必须严格按用户当前偏好依次生成：',
     ];
 
-    appendSlotRules(lines, '[Q1] 镜头视角候选', qs.q1);
-    appendSlotRules(lines, '[Q2] 剧情推进方向', qs.q2);
-    appendSlotRules(lines, '[Q3] NSFW 烈度倾向', qs.q3);
+    appendSlotRules(lines, '视角与候选行动/台词', qs.q1);
 
     lines.push('输出格式与约束：');
     lines.push(
-      `- [Q1]共${q1N}条：每条以【具体角色或阵营名】开头，用10～25字简述此刻状态或动向（轻巧精炼、不写死后续动作，方便用户多选叠加成双/三视角）。`,
+      `- 共输出${q1N}条，每条以【具体角色或阵营名】开头，后接18～48字贴合当前处境的具体候选行动或一句有戏的台词（只点出切入行动或看点，不提前剧透结局）。`,
     );
-    lines.push(
-      `- [Q2]共${q2N}条：结合当前局面动态生成推进方向，1～3为单视角具体抉择姿态（顺势/谨慎/激进，写法保持活口以适配Q1任意角色），4～5为多视角群像推法，每条15～42字，不剧透结局。`,
-    );
-    lines.push(
-      `- [Q3]共${q3N}条：结合当前气氛由轻到重按四档生成4条NSFW选项（1轻度擦边、2常规性爱、3烈度升级/玩法加码、4极限强刺激/玩法拉满），每条12～38字。`,
-    );
-    lines.push('- 每段内各选项用`|`分隔，不要输出槽位编号或规则名称，只保留干净自然的选项文本。');
+    lines.push('- 各条之间使用`|`分隔，不要输出[Q1]/[Q2]/[Q3]分段、槽位编号或规则名称，只输出这4条视角行动选项。');
 
     if (settings.decentralizeUser) {
       lines.push(
@@ -392,9 +404,9 @@ export function buildOptionPrompt(rawSettings) {
       lines.push(
         '- 仅在正常可游玩剧情回复末尾输出，放在正文标签（如</ta_zh>）及存档/状态/变量更新（如<UpdateVariable>）等尾块之外的最末位，不要包进正文标签内，也不要因此省略或打断变量更新。',
       );
-      lines.push('- 选项仅作为下一步候选导演指引，不计入正文字数；若历史中残留旧选项，均视为未发生事件。');
+      lines.push('- 选项仅作为下一步候选导演分镜，不计入正文字数；若历史中残留旧选项，均视为未发生事件。');
       lines.push(
-        '- 当用户输入包含【下轮导演指引】时，严格按其指定的单/双/多视角数量、推进方向与NSFW烈度推进下一幕（若未提及NSFW则按纯剧情自然推进）。',
+        '- 当用户输入包含【下轮导演指引】或【下轮导演分镜】时，严格按其指定的单/双/多视角数量、推进方向与NSFW烈度推进下一幕（若未提及NSFW则按纯剧情自然推进）。',
       );
     }
 
@@ -407,12 +419,7 @@ export function buildOptionPrompt(rawSettings) {
     lines.push('- 输出示例：');
     lines.push('```');
     lines.push('<dream_option>');
-    lines.push('[Q1]');
-    lines.push('【角色A】此刻状态……|【角色B】此刻动向……|【反派阵营】暗中动向……|【上帝群像】正反派全局……');
-    lines.push('[Q2]');
-    lines.push('单视角顺势推进……|单视角谨慎试探……|单视角激进破局……|多视角平行信息差……|多视角推进节点……');
-    lines.push('[Q3]');
-    lines.push('轻度擦边……|常规展开……|深度激烈……|极限烈度……');
+    lines.push('【角色A】具体行动或候选台词……|【角色B】具体行动或候选台词……|【反派视角】敌方动向或台词……|【上帝群像】多方交错推进……');
     lines.push('</dream_option>');
     lines.push('```');
     return lines.join('\n');
@@ -465,20 +472,16 @@ export function buildAuxDirectorGenerateMessages(rawSettings, recentContextSnipp
   const settings = mergeSettings(rawSettings);
   const qs = settings.directorQuestions;
   const q1N = qs.q1.slots.length;
-  const q2N = qs.q2.slots.length;
-  const q3N = qs.q3.slots.length;
 
   const sys =
-    '你是群像互动小说的专属导演选项生成器。请严格根据提供的最近剧情片段和用户的 Q1/Q2/Q3 槽位偏好，为下一幕生成贴合当前人物、地点、伏笔与气氛的动态选项。只输出严格符合要求的 <dream_option> 块，不要输出任何前言、解释或额外正文。';
+    '你是群像互动小说的专属视角分镜生成器。请严格根据提供的最近剧情片段和用户的 Q1 槽位偏好，为下一幕生成贴合当前人物与处境的视角候选行动或台词选项。只输出严格符合要求的 <dream_option> 块，不要输出任何前言、解释或额外正文。';
 
   const lines = [];
   if (typeof recentContextSnippet === 'string' && recentContextSnippet.trim()) {
     lines.push(`【最近剧情片段】\n${recentContextSnippet.trim()}`);
   }
-  lines.push('【用户当前的 Q1 / Q2 / Q3 槽位偏好】');
-  appendSlotRules(lines, '[Q1] 镜头视角候选', qs.q1);
-  appendSlotRules(lines, '[Q2] 剧情推进方向', qs.q2);
-  appendSlotRules(lines, '[Q3] NSFW 烈度倾向', qs.q3);
+  lines.push('【用户当前的 Q1 视角与行动槽位偏好】');
+  appendSlotRules(lines, 'Q1 视角与候选行动/台词', qs.q1);
 
   if (settings.decentralizeUser) {
     lines.push('【群像原则】\n不强行围绕用户主角预留视角，聚焦已出场的各主要角色、同伴与反派阵营。');
@@ -492,17 +495,10 @@ export function buildAuxDirectorGenerateMessages(rawSettings, recentContextSnipp
   lines.push(
     [
       '【严格输出要求】',
-      `- [Q1]共${q1N}条：以【具体角色/阵营名】开头，10～25字简述此刻状态或动向，不写死后续动作；`,
-      `- [Q2]共${q2N}条：1～3为单视角顺势/谨慎/激进具体推法，4～5为多视角平行信息差与节点推进，每条15～42字；`,
-      `- [Q3]共${q3N}条：按1轻度擦边、2常规性爱、3烈度升级/玩法加码、4极限强刺激/玩法拉满结合当前场景生成，每条12～38字；`,
-      '- 每段内用 `|` 分隔，严格按以下格式输出（不要加 Markdown 代码块）：',
+      `- 共输出${q1N}条，每条以【具体角色/阵营名】开头，18～48字，写出贴合当下处境的具体候选行动或一句有戏的台词（不剧透结局）；`,
+      '- 各条之间用 `|` 分隔，不要输出 [Q1]/[Q2]/[Q3] 或槽位编号，严格按以下格式输出（不要加 Markdown 代码块）：',
       '<dream_option>',
-      '[Q1]',
-      Array.from({ length: q1N }, (_, i) => `视角${i + 1}`).join('|'),
-      '[Q2]',
-      Array.from({ length: q2N }, (_, i) => `方向${i + 1}`).join('|'),
-      '[Q3]',
-      Array.from({ length: q3N }, (_, i) => `烈度${i + 1}`).join('|'),
+      Array.from({ length: q1N }, (_, i) => `【视角${i + 1}】具体行动或台词`).join('|'),
       '</dream_option>',
     ].join('\n'),
   );
@@ -521,19 +517,15 @@ export function parseAuxDirectorResponse(rawText) {
 
   if (hasDreamOptionTag(cleaned)) {
     const ext = extractDreamOptionBlock(cleaned);
-    if (ext.found && (ext.sections.q1.length > 0 || ext.sections.q2.length > 0 || ext.sections.q3.length > 0)) {
-      return ext.sections;
+    if (ext.found && ext.sections.q1.length > 0) {
+      return { q1: ext.sections.q1, q2: [], q3: [] };
     }
   }
 
   const unwrapped = cleaned.replace(/^```[a-zA-Z]*\s*/i, '').replace(/\s*```$/i, '').trim();
   const parsedSections = parseStructuredDirectorInner(unwrapped);
-  if (parsedSections.isStructured && parsedSections.q1.length > 0) {
-    return {
-      q1: parsedSections.q1,
-      q2: parsedSections.q2,
-      q3: parsedSections.q3,
-    };
+  if ((parsedSections.isStructured && parsedSections.q1.length > 0) || parsedSections.q1.length >= 2) {
+    return { q1: parsedSections.q1, q2: [], q3: [] };
   }
 
   const firstBrace = unwrapped.indexOf('{');
@@ -542,18 +534,16 @@ export function parseAuxDirectorResponse(rawText) {
     try {
       const obj = JSON.parse(unwrapped.slice(firstBrace, lastBrace + 1));
       const toArr = v => (Array.isArray(v) ? v.map(x => String(x || '').trim()).filter(Boolean) : []);
-      const q1 = toArr(obj.q1 || obj.Q1);
-      const q2 = toArr(obj.q2 || obj.Q2);
-      const q3 = toArr(obj.q3 || obj.Q3);
-      if (q1.length > 0 || q2.length > 0 || q3.length > 0) {
-        return { q1, q2, q3 };
+      const q1 = toArr(obj.q1 || obj.Q1 || obj.options);
+      if (q1.length > 0) {
+        return { q1, q2: [], q3: [] };
       }
     } catch (_err) {
       // fall through
     }
   }
 
-  throw new Error('未能从额外模型返回中解析出 Q1 / Q2 / Q3 选项，请重试或更换模型');
+  throw new Error('未能从额外模型返回中解析出 Q1 选项，请重试或更换模型');
 }
 
 export function formatPovCountLabel(count) {
@@ -718,7 +708,7 @@ export function buildDraftPolishMessages(
   }
   userParts.push(`【用户本轮选定的导演要素 / 草稿】\n${String(draftText || '').trim()}`);
   userParts.push(
-    '请先在 <director_cot>...</director_cot> 内完成简短规划思考，然后在标签外直接输出精炼、适度完善行动节拍与引子台词但保留主叙事空间的【下轮导演分镜】纯文本（100～200字，不要用 Markdown 代码块包裹）。',
+    '请先在 <director_cot>...</director_cot> 内完成 5 步专业导演思考（特别注意多视角时按线分流 NSFW 烈度、利用冷暖反差剪辑、绝不强行污染正常日常/工作线），然后在标签外直接输出【下轮导演分镜】纯文本（单视角约 220～350 字，多视角约 320～450 字；有具象动作/台词锚点但严禁代写正文或写死结局，不要加 Markdown 代码块）。',
   );
 
   return {

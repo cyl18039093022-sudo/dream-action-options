@@ -312,7 +312,7 @@ async function refreshDirectorOptionsForMessage(mesId, statusEl = null) {
         ? `额外模型（${settings.apiModel}）`
         : '当前润色通道';
     if (statusEl) {
-      showFeedback(statusEl, `正在调用${channelHint}重刷 Q1 / Q2 / Q3 选项...`, false, 0);
+      showFeedback(statusEl, `正在调用${channelHint}重刷 Q1 视角与行动选项...`, false, 0);
     }
     const snippet = getContextSnippetUpTo(mesId, 3, 2200);
     const { systemPrompt, userPrompt } = buildAuxDirectorGenerateMessages(settings, snippet);
@@ -656,8 +656,13 @@ function createRuleEditorWidget({ onSaved, compact = false }) {
       btn.classList.toggle('is-active', btn.dataset.tab === activeTab);
     });
 
-    hintEl.textContent =
-      '修改保存后：下一轮主模型会按你的新偏好生成；点卡片上的「🔄 重刷」可立刻调用额外模型按新偏好重出本轮选项。';
+    if (activeTab === 'q1') {
+      hintEl.textContent =
+        'Q1 由 AI 动态生成：保存后下一轮生效，点卡片右上角「🔄 重刷」可立刻按新偏好重出本轮 Q1。';
+    } else {
+      hintEl.textContent =
+        'Q2、Q3 为固定可编辑选项：点「保存生效」后当前卡片立刻刷新，选中后由「✨ AI 导演规划」结合 Q1 精准落地，永不打架。';
+    }
 
     fieldsHost.innerHTML = '';
     const qObj = draftQuestions[activeTab];
@@ -1047,6 +1052,85 @@ function buildQuestionCardSection({
   return section;
 }
 
+function buildCompactSlotSection({ qTag, title, slots, placeholder, onSelectChange, onCustomChange }) {
+  const section = document.createElement('div');
+  section.className = 'dao-q-section';
+
+  const titleRow = document.createElement('div');
+  titleRow.className = 'dao-q-title-row';
+
+  const titleEl = document.createElement('div');
+  titleEl.className = 'dao-q-title';
+  titleEl.textContent = `${qTag} · ${title}`;
+  titleRow.appendChild(titleEl);
+
+  const grid = document.createElement('div');
+  grid.className = 'dao-compact-grid';
+
+  const descBox = document.createElement('div');
+  descBox.className = 'dao-compact-desc';
+  descBox.hidden = true;
+
+  let selectedIdx = -1;
+  const hasOddLast = slots.length % 2 === 1;
+
+  slots.forEach((slot, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'dao-compact-card';
+    if (hasOddLast && idx === slots.length - 1) {
+      btn.classList.add('dao-compact-card--full');
+    }
+    btn.setAttribute('aria-pressed', 'false');
+    btn.title = slot.desc || slot.label;
+
+    const num = document.createElement('span');
+    num.className = 'dao-option-index';
+    num.textContent = String(idx + 1);
+
+    const labelEl = document.createElement('span');
+    labelEl.className = 'dao-compact-label';
+    labelEl.textContent = slot.label;
+
+    btn.append(num, labelEl);
+    btn.addEventListener('click', () => {
+      selectedIdx = selectedIdx === idx ? -1 : idx;
+      grid.querySelectorAll('.dao-compact-card').forEach((node, i) => {
+        const active = i === selectedIdx;
+        node.classList.toggle('is-selected', active);
+        node.setAttribute('aria-pressed', String(active));
+      });
+
+      if (selectedIdx >= 0) {
+        const chosen = slots[selectedIdx];
+        if (chosen.desc) {
+          descBox.textContent = chosen.desc;
+          descBox.hidden = false;
+        } else {
+          descBox.hidden = true;
+        }
+        onSelectChange(chosen.desc ? `${chosen.label}（${chosen.desc}）` : chosen.label);
+      } else {
+        descBox.hidden = true;
+        onSelectChange('');
+      }
+    });
+
+    grid.appendChild(btn);
+  });
+
+  const customInput = document.createElement('input');
+  customInput.type = 'text';
+  customInput.className = 'dao-input dao-q-custom';
+  customInput.placeholder = placeholder;
+  customInput.addEventListener('input', () => {
+    onCustomChange(customInput.value);
+  });
+
+  section.append(titleRow, grid, descBox, customInput);
+  return section;
+}
+
 function buildDirectorPanel({ sections, isAuxOverride, settings, mesId, signature }) {
   const panel = document.createElement('section');
   panel.className = 'dao-panel dao-panel--director';
@@ -1060,14 +1144,6 @@ function buildDirectorPanel({ sections, isAuxOverride, settings, mesId, signatur
 
   const qs = settings.directorQuestions;
   const q1Items = sections.q1 || [];
-  const hasDynamicQ2 = Array.isArray(sections.q2) && sections.q2.length > 0;
-  const hasDynamicQ3 = Array.isArray(sections.q3) && sections.q3.length > 0;
-
-  const formatStaticSlots = slots =>
-    slots.map(s => (s.desc ? `${s.label}：${s.desc}` : s.label));
-
-  const q2Items = hasDynamicQ2 ? sections.q2 : formatStaticSlots(qs.q2.slots);
-  const q3Items = hasDynamicQ3 ? sections.q3 : formatStaticSlots(qs.q3.slots);
 
   const state = {
     q1Items: [],
@@ -1142,7 +1218,7 @@ function buildDirectorPanel({ sections, isAuxOverride, settings, mesId, signatur
 
   const draftTextarea = document.createElement('textarea');
   draftTextarea.className = 'dao-textarea dao-draft-box';
-  draftTextarea.rows = 4;
+  draftTextarea.rows = 6;
   draftTextarea.placeholder = '点选上方 Q1 / Q2 / Q3 自动汇总本轮推进指引，你也可以直接在这里修改或点 AI 润色…';
 
   const undoDraftBtn = document.createElement('button');
@@ -1214,13 +1290,11 @@ function buildDirectorPanel({ sections, isAuxOverride, settings, mesId, signatur
     },
   });
 
-  const q2Section = buildQuestionCardSection({
+  const q2Section = buildCompactSlotSection({
     qTag: 'Q2',
     title: qs.q2.title,
-    items: q2Items,
+    slots: qs.q2.slots,
     placeholder: '自定义本轮推进方向（可选）',
-    fallbackNote: hasDynamicQ2 ? '' : '默认模板（点「🔄 重刷」可动态生成）',
-    multiSelect: false,
     onSelectChange: val => {
       state.q2Text = val;
       refreshDraftFromSelection();
@@ -1231,13 +1305,11 @@ function buildDirectorPanel({ sections, isAuxOverride, settings, mesId, signatur
     },
   });
 
-  const q3Section = buildQuestionCardSection({
+  const q3Section = buildCompactSlotSection({
     qTag: 'Q3',
     title: qs.q3.title,
-    items: q3Items,
+    slots: qs.q3.slots,
     placeholder: '补充 NSFW 烈度或细节偏好（可选，不选即纯剧情）',
-    fallbackNote: hasDynamicQ3 ? '' : '默认模板（点「🔄 重刷」可动态生成）',
-    multiSelect: false,
     onSelectChange: val => {
       state.q3Text = val;
       refreshDraftFromSelection();
@@ -1277,7 +1349,7 @@ function buildDirectorPanel({ sections, isAuxOverride, settings, mesId, signatur
 
     try {
       const curSettings = getSettings();
-      const contextSnippet = curSettings.polishIncludeContext ? getContextSnippetUpTo(mesId, 3, 1800) : '';
+      const contextSnippet = curSettings.polishIncludeContext ? getContextSnippetUpTo(mesId, 3, 2200) : '';
       const { systemPrompt, userPrompt } = buildDraftPolishMessages(
         rawDraft,
         contextSnippet,
@@ -1584,7 +1656,7 @@ function mountSettingsPanel() {
         <div class="dao-setting-row">
           <label for="dao_mode">工作模式</label>
           <select id="dao_mode" class="text_pole">
-            <option value="director">群像导演台（Q1/Q2/Q3 全动态文字块 + 可编辑 + 重刷/润色）</option>
+            <option value="director">群像导演台（Q1 动态视角行动 + Q2/Q3 固定双列可编辑 + AI 导演规划）</option>
             <option value="nsfw">经典梦境选项 · NSFW 推进（一键点选）</option>
             <option value="normal">经典梦境选项 · 正常推进</option>
             <option value="off">关闭（不注入规则）</option>
@@ -1594,8 +1666,8 @@ function mountSettingsPanel() {
         <div class="dao-setting-row" id="dao_director_source_wrap">
           <label for="dao_director_source">每轮默认选项生成来源</label>
           <select id="dao_director_source" class="text_pole">
-            <option value="main-model">主模型顺带生成（推荐：吃完整世界书；点「🔄 重刷」调用下方额外模型）</option>
-            <option value="aux-api">额外模型每轮独立生成（主模型不写选项，正文完自动调下方模型）</option>
+            <option value="main-model">主模型顺带生成 Q1（推荐：吃完整世界书；点「🔄 重刷」调用下方额外模型）</option>
+            <option value="aux-api">额外模型每轮独立生成 Q1（主模型不写选项，正文完自动调下方模型）</option>
           </select>
         </div>
 
