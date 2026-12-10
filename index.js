@@ -1,11 +1,21 @@
 import {
   MODULE_NAME,
   PROMPT_KEY,
+  DEFAULT_DIRECTOR_QUESTIONS,
+  DEFAULT_POLISH_PROMPT,
   DEFAULT_SETTINGS,
+  cloneDirectorQuestions,
   clampOptionCount,
   mergeSettings,
   extractDreamOptionBlock,
+  stripDreamOptionsForPrompt,
   buildOptionPrompt,
+  assembleDirectorDirective,
+  buildOpenAIChatUrl,
+  stripReasoningOutput,
+  buildDraftPolishMessages,
+  buildQuestionPolishMessages,
+  parsePolishedQuestionsJson,
   cleanChatForGeneration,
 } from './core.js';
 
@@ -14,6 +24,7 @@ const HIDDEN_CLASS = 'dao-hidden-raw';
 const SETTINGS_ROOT_ID = 'dao_settings_root';
 
 let isActive = false;
+let isPolishingInternal = false;
 let boundEvents = [];
 let renderTimer = null;
 let warnedMissingPromptApi = false;
@@ -75,6 +86,111 @@ function syncExtensionPrompt(forceClear = false) {
   }
 }
 
+function getRecentContextSnippet(maxChars = 900) {
+  const ctx = getContextSafe();
+  const chat = ctx?.chat;
+  if (!Array.isArray(chat) || chat.length === 0) return '';
+
+  const picked = [];
+  for (let i = chat.length - 1; i >= 0 && picked.length < 2; i -= 1) {
+    const msg = chat[i];
+    if (!msg || msg.is_system || typeof msg.mes !== 'string') continue;
+    const cleaned = stripDreamOptionsForPrompt(msg.mes)
+      .replace(/<(think|thinking|thought|cot|[a-zA-Z0-9_]+_cot)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
+      .replace(/<\/?(?:ta|tw)_[a-zA-Z0-9_:-]+\b[^>]*>/gi, '')
+      .trim();
+    if (!cleaned) continue;
+    const roleLabel = msg.is_user ? '用户' : msg.name || '叙事';
+    picked.unshift(`[${roleLabel}] ${cleaned.slice(-Math.floor(maxChars / 2))}`);
+  }
+  return picked.join('\n\n').slice(-maxChars);
+}
+
+async function callPolishApi(systemPrompt, userPrompt, settings) {
+  const cfg = mergeSettings(settings);
+
+  if (cfg.apiMode === 'custom-openai') {
+    const url = buildOpenAIChatUrl(cfg.apiBaseUrl);
+    if (!url) {
+      throw new Error('请先在扩展设置中填写副 API 地址（Base URL）');
+    }
+    if (!cfg.apiModel) {
+      throw new Error('请先在扩展设置中填写副 API 模型名称（Model）');
+    }
+
+    const headers = { 'Content-Type': 'application/json' };
+    if (cfg.apiKey && cfg.apiKey.trim()) {
+      headers.Authorization = `Bearer ${cfg.apiKey.trim()}`;
+    }
+
+    let response;
+    try {
+      response = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model: cfg.apiModel,
+          temperature: 0.7,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+        }),
+      });
+    } catch (_networkError) {
+      throw new Error('副 API 请求失败（可能是网络不可达或中转站未开启浏览器跨域 CORS，可改用“复用酒馆主 API”）');
+    }
+
+    if (!response.ok) {
+      let detail = '';
+      try {
+        detail = (await response.text()).slice(0, 180);
+      } catch (_err) {
+        // ignore body read error
+      }
+      throw new Error(`副 API 返回 HTTP ${response.status}${detail ? `：${detail}` : ''}`);
+    }
+
+    const data = await response.json();
+    const rawContent = data?.choices?.[0]?.message?.content;
+    let text = '';
+    if (typeof rawContent === 'string') {
+      text = rawContent;
+    } else if (Array.isArray(rawContent)) {
+      text = rawContent
+        .map(part => (typeof part === 'string' ? part : part?.text || ''))
+        .join('');
+    }
+    const cleaned = stripReasoningOutput(text);
+    if (!cleaned) {
+      throw new Error('副 API 返回内容为空');
+    }
+    return cleaned;
+  }
+
+  // Default: reuse current SillyTavern connection via generateRaw
+  const ctx = getContextSafe();
+  if (!ctx || typeof ctx.generateRaw !== 'function') {
+    throw new Error('当前酒馆上下文不支持 generateRaw，请在扩展设置切换到“自定义副 API”');
+  }
+
+  isPolishingInternal = true;
+  try {
+    const result = await ctx.generateRaw({
+      prompt: userPrompt,
+      systemPrompt,
+      quietToLoud: false,
+    });
+    const cleaned = stripReasoningOutput(typeof result === 'string' ? result : String(result || ''));
+    if (!cleaned) {
+      throw new Error('主 API 返回内容为空');
+    }
+    return cleaned;
+  } finally {
+    isPolishingInternal = false;
+  }
+}
+
 function normalizeForCompare(str) {
   return String(str || '')
     .replace(/｜/g, '|')
@@ -101,7 +217,6 @@ function unwrapHiddenSpans(container) {
 function hideRawOptionNodes(mesText, extracted) {
   if (!mesText || !extracted || !extracted.found) return;
 
-  // 1. Custom <dream_option> elements that survived sanitization
   mesText.querySelectorAll('dream_option').forEach(node => {
     node.classList.add(HIDDEN_CLASS);
   });
@@ -109,18 +224,21 @@ function hideRawOptionNodes(mesText, extracted) {
   const targetJoined = normalizeForCompare(extracted.options.join('|'));
   const targetRaw = normalizeForCompare(extracted.rawInner);
   const firstOpt = extracted.options[0] ? normalizeForCompare(extracted.options[0]) : '';
-  const lastOpt = extracted.options.length > 1 ? normalizeForCompare(extracted.options[extracted.options.length - 1]) : '';
+  const lastOpt =
+    extracted.options.length > 1 ? normalizeForCompare(extracted.options[extracted.options.length - 1]) : '';
 
   const isWholeOptionText = text => {
     const norm = normalizeForCompare(text);
     if (!norm) return false;
-    if (/<dream_option\b[\s\S]*<\/dream_option\s*>/i.test(norm) && norm.replace(/<dream_option\b[\s\S]*<\/dream_option\s*>/gi, '').trim() === '') {
+    if (
+      /<dream_option\b[\s\S]*<\/dream_option\s*>/i.test(norm) &&
+      norm.replace(/<dream_option\b[\s\S]*<\/dream_option\s*>/gi, '').trim() === ''
+    ) {
       return true;
     }
     if (norm === targetJoined || (targetRaw && norm === targetRaw)) {
       return true;
     }
-    // Strip markdown code fence wrappers if AI wrapped the block
     const unfenced = norm.replace(/^```[a-zA-Z]*\s*/, '').replace(/\s*```$/, '').trim();
     if (unfenced === targetJoined || (targetRaw && unfenced === targetRaw)) {
       return true;
@@ -128,7 +246,6 @@ function hideRawOptionNodes(mesText, extracted) {
     return false;
   };
 
-  // 2. Block elements whose entire text is the raw option block
   const blocks = Array.from(mesText.querySelectorAll('p, div, pre, blockquote'));
   for (let i = blocks.length - 1; i >= 0; i -= 1) {
     const el = blocks[i];
@@ -139,7 +256,6 @@ function hideRawOptionNodes(mesText, extracted) {
     }
   }
 
-  // 3. Inline trailing match inside a mixed paragraph (story text + raw options without blank line)
   const walker = document.createTreeWalker(mesText, NodeFilter.SHOW_TEXT);
   const textNodes = [];
   let cur;
@@ -154,7 +270,6 @@ function hideRawOptionNodes(mesText, extracted) {
     const val = tn.nodeValue || '';
     if (!val.trim()) continue;
 
-    // Case A: escaped or literal <dream_option> or </dream_option> inside text node
     const tagMatch = val.match(/(?:&lt;|＜|<)\s*\/?\s*dream_option\b[\s\S]*$/i);
     if (tagMatch && typeof tagMatch.index === 'number') {
       const wrapNode = tn.splitText(tagMatch.index);
@@ -166,7 +281,6 @@ function hideRawOptionNodes(mesText, extracted) {
       continue;
     }
 
-    // Case B: DOMPurify stripped tags, leaving "opt1|opt2|..." appended to a paragraph or between <br>s
     if (firstOpt && lastOpt && /[|｜]/.test(val)) {
       const idx = val.indexOf(extracted.options[0]);
       if (idx >= 0) {
@@ -213,25 +327,27 @@ function setTextareaValue(target, nextValue) {
   }
 }
 
-function showFeedback(statusEl, message, isError = false) {
+function showFeedback(statusEl, message, isError = false, durationMs = 2600) {
   if (statusEl) {
     statusEl.textContent = message;
     statusEl.dataset.error = isError ? '1' : '0';
     statusEl.hidden = false;
     clearTimeout(statusEl._daoTimer);
-    statusEl._daoTimer = setTimeout(() => {
-      statusEl.hidden = true;
-    }, 2200);
+    if (durationMs > 0) {
+      statusEl._daoTimer = setTimeout(() => {
+        statusEl.hidden = true;
+      }, durationMs);
+    }
   }
   if (isError && window.toastr && typeof window.toastr.warning === 'function') {
     window.toastr.warning(message);
   }
 }
 
-function applyOptionChoice(optionText, inputMode, statusEl) {
+function applyTextToChat(optionText, inputMode, statusEl) {
   const text = String(optionText || '').trim();
   if (!text) {
-    showFeedback(statusEl, '选项内容为空', true);
+    showFeedback(statusEl, '请先点选至少一项或在下方输入推进内容', true);
     return;
   }
 
@@ -247,7 +363,7 @@ function applyOptionChoice(optionText, inputMode, statusEl) {
 
   const current = String(textarea.value || '');
   if (current.trimStart().startsWith('/')) {
-    showFeedback(statusEl, '输入框内有斜杠命令，请先处理后再点选项', true);
+    showFeedback(statusEl, '输入框内有斜杠命令，请先处理后再操作', true);
     return;
   }
 
@@ -267,7 +383,7 @@ function applyOptionChoice(optionText, inputMode, statusEl) {
       return;
     }
     sendBtn.click();
-    showFeedback(statusEl, '已发送该选项');
+    showFeedback(statusEl, '已发送推进指引');
     return;
   }
 
@@ -283,6 +399,207 @@ function applyOptionChoice(optionText, inputMode, statusEl) {
   showFeedback(statusEl, '已追加到输入框');
 }
 
+function createRuleEditorWidget({ onSaved, compact = false }) {
+  const wrap = document.createElement('div');
+  wrap.className = compact ? 'dao-rule-editor dao-rule-editor--compact' : 'dao-rule-editor';
+
+  let activeTab = 'q1';
+  let draftQuestions = cloneDirectorQuestions(getSettings().directorQuestions);
+  let previousBeforePolish = null;
+
+  const tabsBar = document.createElement('div');
+  tabsBar.className = 'dao-editor-tabs';
+
+  const tabMeta = [
+    { key: 'q1', label: 'Q1 视角与走向' },
+    { key: 'q2', label: 'Q2 拍法与侧重' },
+    { key: 'q3', label: 'Q3 NSFW/氛围' },
+  ];
+
+  const hintEl = document.createElement('div');
+  hintEl.className = 'dao-editor-hint';
+
+  const fieldsHost = document.createElement('div');
+  fieldsHost.className = 'dao-editor-fields';
+
+  const statusEl = document.createElement('div');
+  statusEl.className = 'dao-status';
+  statusEl.setAttribute('role', 'status');
+  statusEl.hidden = true;
+
+  const actionsBar = document.createElement('div');
+  actionsBar.className = 'dao-editor-actions';
+
+  const polishBtn = document.createElement('button');
+  polishBtn.type = 'button';
+  polishBtn.className = 'dao-btn dao-btn-accent';
+  polishBtn.textContent = '✨ AI 润色规则';
+
+  const undoBtn = document.createElement('button');
+  undoBtn.type = 'button';
+  undoBtn.className = 'dao-btn';
+  undoBtn.textContent = '撤销润色';
+  undoBtn.hidden = true;
+
+  const saveBtn = document.createElement('button');
+  saveBtn.type = 'button';
+  saveBtn.className = 'dao-btn dao-btn-primary';
+  saveBtn.textContent = '保存生效';
+
+  const resetBtn = document.createElement('button');
+  resetBtn.type = 'button';
+  resetBtn.className = 'dao-btn';
+  resetBtn.textContent = '恢复默认';
+
+  actionsBar.append(polishBtn, undoBtn, saveBtn, resetBtn);
+
+  function renderFields() {
+    tabsBar.querySelectorAll('.dao-editor-tab').forEach(btn => {
+      btn.classList.toggle('is-active', btn.dataset.tab === activeTab);
+    });
+
+    if (activeTab === 'q1') {
+      hintEl.textContent = '修改 Q1 会直接影响下一轮 AI 推荐给你的 4 条视角与剧情走向（保存后下一轮生效）。';
+    } else if (activeTab === 'q2') {
+      hintEl.textContent = '修改 Q2 会立即更新卡片上的拍法/侧重点按钮，并在勾选后发给主 AI。';
+    } else {
+      hintEl.textContent = '修改 Q3 会立即更新卡片上的尺度/氛围按钮（说明留空表示该项默认不额外干预）。';
+    }
+
+    fieldsHost.innerHTML = '';
+    const qObj = draftQuestions[activeTab];
+
+    const titleRow = document.createElement('div');
+    titleRow.className = 'dao-field-row';
+    const titleLabel = document.createElement('label');
+    titleLabel.textContent = `${activeTab.toUpperCase()} 问题标题`;
+    const titleInput = document.createElement('input');
+    titleInput.type = 'text';
+    titleInput.className = 'dao-input';
+    titleInput.value = qObj.title;
+    titleInput.addEventListener('input', () => {
+      qObj.title = titleInput.value;
+    });
+    titleRow.append(titleLabel, titleInput);
+    fieldsHost.appendChild(titleRow);
+
+    qObj.slots.forEach((slot, idx) => {
+      const card = document.createElement('div');
+      card.className = 'dao-slot-edit-card';
+
+      const headRow = document.createElement('div');
+      headRow.className = 'dao-slot-edit-head';
+
+      const badge = document.createElement('span');
+      badge.className = 'dao-slot-badge';
+      badge.textContent = `选项 ${idx + 1}`;
+
+      const nameInput = document.createElement('input');
+      nameInput.type = 'text';
+      nameInput.className = 'dao-input dao-input-sm';
+      nameInput.placeholder = '短标题（如：激进推进）';
+      nameInput.value = slot.label;
+      nameInput.addEventListener('input', () => {
+        slot.label = nameInput.value;
+      });
+
+      headRow.append(badge, nameInput);
+
+      const descInput = document.createElement('textarea');
+      descInput.className = 'dao-textarea dao-textarea-sm';
+      descInput.rows = 2;
+      descInput.placeholder =
+        activeTab === 'q1'
+          ? '填写希望 AI 按什么视角与风格推荐此项，例如：【主角视角】激进推进，主动挑起冲突…'
+          : '填写选中此项时发给 AI 的具体指引（留空表示默认不额外干预）';
+      descInput.value = slot.desc;
+      descInput.addEventListener('input', () => {
+        slot.desc = descInput.value;
+      });
+
+      card.append(headRow, descInput);
+      fieldsHost.appendChild(card);
+    });
+  }
+
+  tabMeta.forEach(t => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'dao-editor-tab';
+    btn.dataset.tab = t.key;
+    btn.textContent = t.label;
+    btn.addEventListener('click', () => {
+      activeTab = t.key;
+      renderFields();
+    });
+    tabsBar.appendChild(btn);
+  });
+
+  polishBtn.addEventListener('click', async () => {
+    if (polishBtn.disabled) return;
+    polishBtn.disabled = true;
+    const origText = polishBtn.textContent;
+    polishBtn.textContent = '润色中...';
+    showFeedback(statusEl, '正在调用 AI 润色 Q1/Q2/Q3 规则...', false, 0);
+
+    try {
+      const settings = getSettings();
+      const { systemPrompt, userPrompt } = buildQuestionPolishMessages(draftQuestions, settings.polishPrompt);
+      const raw = await callPolishApi(systemPrompt, userPrompt, settings);
+      const polished = parsePolishedQuestionsJson(raw, draftQuestions);
+      previousBeforePolish = cloneDirectorQuestions(draftQuestions);
+      draftQuestions = polished;
+      undoBtn.hidden = false;
+      renderFields();
+      showFeedback(statusEl, '润色完成！检查无误后点“保存生效”，不满意可点“撤销润色”。', false, 5000);
+    } catch (error) {
+      showFeedback(statusEl, error instanceof Error ? error.message : '润色失败', true, 5000);
+    } finally {
+      polishBtn.disabled = false;
+      polishBtn.textContent = origText;
+    }
+  });
+
+  undoBtn.addEventListener('click', () => {
+    if (!previousBeforePolish) return;
+    draftQuestions = cloneDirectorQuestions(previousBeforePolish);
+    previousBeforePolish = null;
+    undoBtn.hidden = true;
+    renderFields();
+    showFeedback(statusEl, '已恢复润色前的规则');
+  });
+
+  saveBtn.addEventListener('click', () => {
+    const normalized = cloneDirectorQuestions(draftQuestions);
+    draftQuestions = normalized;
+    const next = saveSettings({ directorQuestions: normalized });
+    syncExtensionPrompt();
+    syncSettingsForm(next);
+    showFeedback(statusEl, '已保存！Q2/Q3 立即刷新，Q1 将从下一轮开始生效。');
+    if (typeof onSaved === 'function') {
+      onSaved(next);
+    }
+  });
+
+  resetBtn.addEventListener('click', () => {
+    previousBeforePolish = cloneDirectorQuestions(draftQuestions);
+    draftQuestions = cloneDirectorQuestions(DEFAULT_DIRECTOR_QUESTIONS);
+    undoBtn.hidden = false;
+    renderFields();
+    showFeedback(statusEl, '已载入默认规则，点“保存生效”应用');
+  });
+
+  wrap.append(tabsBar, hintEl, fieldsHost, statusEl, actionsBar);
+  renderFields();
+
+  wrap._syncFromSettings = newSettings => {
+    draftQuestions = cloneDirectorQuestions(newSettings.directorQuestions);
+    renderFields();
+  };
+
+  return wrap;
+}
+
 function syncAllPanelSettings(settings) {
   document.querySelectorAll(`[${PANEL_ATTR}="1"]`).forEach(panel => {
     panel.dataset.theme = settings.theme;
@@ -291,16 +608,11 @@ function syncAllPanelSettings(settings) {
     const themeBtn = panel.querySelector('.dao-pill-theme');
     if (themeBtn) {
       themeBtn.textContent = settings.theme === 'light' ? '浅白' : '酒馆';
-      themeBtn.setAttribute('aria-label', `切换皮肤，当前：${settings.theme === 'light' ? '简约浅白' : '跟随酒馆'}`);
     }
 
     const modeBtn = panel.querySelector('.dao-pill-mode');
     if (modeBtn) {
       modeBtn.textContent = settings.inputMode === 'direct-send' ? '直发' : '追加';
-      modeBtn.setAttribute(
-        'aria-label',
-        `切换点击行为，当前：${settings.inputMode === 'direct-send' ? '直接发送' : '追加到输入框'}`,
-      );
     }
 
     const collapseBtn = panel.querySelector('.dao-pill-collapse');
@@ -309,25 +621,19 @@ function syncAllPanelSettings(settings) {
       collapseBtn.setAttribute('aria-expanded', String(!settings.collapsed));
     }
 
-    const listEl = panel.querySelector('.dao-list');
-    if (listEl) {
-      listEl.hidden = Boolean(settings.collapsed);
+    const bodyEl = panel.querySelector('.dao-body');
+    if (bodyEl) {
+      bodyEl.hidden = Boolean(settings.collapsed);
+    }
+
+    const primarySendBtn = panel.querySelector('.dao-send-primary');
+    if (primarySendBtn) {
+      primarySendBtn.textContent = settings.inputMode === 'direct-send' ? '直接发送' : '填入输入框';
     }
   });
 }
 
-function buildOptionPanel(options, settings, mesId) {
-  const panel = document.createElement('section');
-  panel.className = 'dao-panel';
-  panel.setAttribute(PANEL_ATTR, '1');
-  panel.setAttribute('aria-label', '梦境行动选项');
-  panel.dataset.mesId = String(mesId);
-  panel.dataset.theme = settings.theme;
-  panel.dataset.signature = options.join('\u0001');
-  if (settings.collapsed) {
-    panel.classList.add('is-collapsed');
-  }
-
+function buildHeaderBar(titleText, countText, settings, extraButtons = []) {
   const header = document.createElement('div');
   header.className = 'dao-header';
 
@@ -336,16 +642,18 @@ function buildOptionPanel(options, settings, mesId) {
 
   const title = document.createElement('span');
   title.className = 'dao-title';
-  title.textContent = '梦境选项';
+  title.textContent = titleText;
 
   const count = document.createElement('span');
   count.className = 'dao-count';
-  count.textContent = `${options.length} 项`;
+  count.textContent = countText;
 
   titleGroup.append(title, count);
 
   const controls = document.createElement('div');
   controls.className = 'dao-controls';
+
+  extraButtons.forEach(btn => controls.appendChild(btn));
 
   const themeBtn = document.createElement('button');
   themeBtn.type = 'button';
@@ -386,6 +694,21 @@ function buildOptionPanel(options, settings, mesId) {
 
   controls.append(themeBtn, modeBtn, collapseBtn);
   header.append(titleGroup, controls);
+  return header;
+}
+
+function buildClassicPanel(options, settings, mesId) {
+  const panel = document.createElement('section');
+  panel.className = 'dao-panel';
+  panel.setAttribute(PANEL_ATTR, '1');
+  panel.setAttribute('aria-label', '梦境行动选项');
+  panel.dataset.mesId = String(mesId);
+  panel.dataset.mode = 'classic';
+  panel.dataset.theme = settings.theme;
+  panel.dataset.signature = `classic|${options.join('\u0001')}`;
+  if (settings.collapsed) panel.classList.add('is-collapsed');
+
+  const header = buildHeaderBar('梦境选项', `${options.length} 项`, settings);
 
   const statusEl = document.createElement('div');
   statusEl.className = 'dao-status';
@@ -393,10 +716,13 @@ function buildOptionPanel(options, settings, mesId) {
   statusEl.setAttribute('aria-live', 'polite');
   statusEl.hidden = true;
 
+  const body = document.createElement('div');
+  body.className = 'dao-body';
+  body.hidden = Boolean(settings.collapsed);
+
   const list = document.createElement('div');
   list.className = 'dao-list';
   list.setAttribute('role', 'list');
-  list.hidden = Boolean(settings.collapsed);
 
   options.forEach((optText, idx) => {
     const btn = document.createElement('button');
@@ -418,7 +744,7 @@ function buildOptionPanel(options, settings, mesId) {
       btn.classList.add('is-pending');
       try {
         const cur = getSettings();
-        applyOptionChoice(optText, cur.inputMode, statusEl);
+        applyTextToChat(optText, cur.inputMode, statusEl);
       } finally {
         setTimeout(() => btn.classList.remove('is-pending'), 420);
       }
@@ -427,7 +753,329 @@ function buildOptionPanel(options, settings, mesId) {
     list.appendChild(btn);
   });
 
-  panel.append(header, statusEl, list);
+  body.appendChild(list);
+  panel.append(header, statusEl, body);
+  return panel;
+}
+
+function buildDirectorPanel(options, settings, mesId) {
+  const panel = document.createElement('section');
+  panel.className = 'dao-panel dao-panel--director';
+  panel.setAttribute(PANEL_ATTR, '1');
+  panel.setAttribute('aria-label', '群像导演台');
+  panel.dataset.mesId = String(mesId);
+  panel.dataset.mode = 'director';
+  panel.dataset.theme = settings.theme;
+  panel.dataset.signature = `director|${JSON.stringify(settings.directorQuestions)}|${options.join('\u0001')}`;
+  if (settings.collapsed) panel.classList.add('is-collapsed');
+
+  const state = {
+    q1Index: -1,
+    q1Custom: '',
+    q2Index: -1,
+    q2Custom: '',
+    q3Index: 0,
+    q3Custom: '',
+    draftBeforePolish: null,
+  };
+
+  const ruleToggleBtn = document.createElement('button');
+  ruleToggleBtn.type = 'button';
+  ruleToggleBtn.className = 'dao-pill dao-pill-rules';
+  ruleToggleBtn.title = '编辑 Q1 / Q2 / Q3 选项规则与方向';
+  ruleToggleBtn.textContent = '⚙ 规则';
+  ruleToggleBtn.setAttribute('aria-expanded', 'false');
+
+  const header = buildHeaderBar('群像导演台', `${options.length} 线`, settings, [ruleToggleBtn]);
+
+  const statusEl = document.createElement('div');
+  statusEl.className = 'dao-status';
+  statusEl.setAttribute('role', 'status');
+  statusEl.setAttribute('aria-live', 'polite');
+  statusEl.hidden = true;
+
+  const body = document.createElement('div');
+  body.className = 'dao-body';
+  body.hidden = Boolean(settings.collapsed);
+
+  // Inline collapsible Q1/Q2/Q3 rule editor drawer
+  const ruleDrawer = document.createElement('div');
+  ruleDrawer.className = 'dao-rule-drawer';
+  ruleDrawer.hidden = true;
+  const ruleWidget = createRuleEditorWidget({
+    compact: true,
+    onSaved: () => {
+      scheduleRender(10);
+    },
+  });
+  ruleDrawer.appendChild(ruleWidget);
+
+  ruleToggleBtn.addEventListener('click', () => {
+    const nextOpen = ruleDrawer.hidden;
+    ruleDrawer.hidden = !nextOpen;
+    ruleToggleBtn.setAttribute('aria-expanded', String(nextOpen));
+    ruleToggleBtn.classList.toggle('is-active', nextOpen);
+    if (nextOpen && typeof ruleWidget._syncFromSettings === 'function') {
+      ruleWidget._syncFromSettings(getSettings());
+    }
+  });
+
+  const qs = settings.directorQuestions;
+
+  // Draft box & updater
+  const draftTextarea = document.createElement('textarea');
+  draftTextarea.className = 'dao-textarea dao-draft-box';
+  draftTextarea.rows = 4;
+  draftTextarea.placeholder = '点选上方 Q1 / Q2 / Q3 自动生成本轮推进指引，你也可以直接在这里增删修改…';
+
+  const undoDraftBtn = document.createElement('button');
+  undoDraftBtn.type = 'button';
+  undoDraftBtn.className = 'dao-btn';
+  undoDraftBtn.textContent = '撤销润色';
+  undoDraftBtn.hidden = true;
+
+  function refreshDraftFromSelection() {
+    const curQs = getSettings().directorQuestions;
+    const q1Text = state.q1Index >= 0 ? options[state.q1Index] || '' : '';
+    const q2Slot = state.q2Index >= 0 ? curQs.q2.slots[state.q2Index] || null : null;
+    const rawQ3 = state.q3Index >= 0 ? curQs.q3.slots[state.q3Index] || null : null;
+    const q3Slot = rawQ3 && rawQ3.desc ? rawQ3 : null;
+
+    draftTextarea.value = assembleDirectorDirective({
+      questions: curQs,
+      q1Text,
+      q1Custom: state.q1Custom,
+      q2Slot,
+      q2Custom: state.q2Custom,
+      q3Slot,
+      q3Custom: state.q3Custom,
+    });
+    state.draftBeforePolish = null;
+    undoDraftBtn.hidden = true;
+  }
+
+  // --- Q1 Section ---
+  const q1Section = document.createElement('div');
+  q1Section.className = 'dao-q-section';
+
+  const q1Title = document.createElement('div');
+  q1Title.className = 'dao-q-title';
+  q1Title.textContent = `Q1 · ${qs.q1.title}`;
+
+  const q1List = document.createElement('div');
+  q1List.className = 'dao-list';
+
+  options.forEach((optText, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'dao-option';
+    btn.setAttribute('aria-pressed', 'false');
+
+    const num = document.createElement('span');
+    num.className = 'dao-option-index';
+    num.textContent = String(idx + 1);
+
+    const text = document.createElement('span');
+    text.className = 'dao-option-text';
+    text.textContent = optText;
+
+    btn.append(num, text);
+    btn.addEventListener('click', () => {
+      state.q1Index = state.q1Index === idx ? -1 : idx;
+      q1List.querySelectorAll('.dao-option').forEach((node, i) => {
+        const selected = i === state.q1Index;
+        node.classList.toggle('is-selected', selected);
+        node.setAttribute('aria-pressed', String(selected));
+      });
+      refreshDraftFromSelection();
+    });
+    q1List.appendChild(btn);
+  });
+
+  const q1CustomInput = document.createElement('input');
+  q1CustomInput.type = 'text';
+  q1CustomInput.className = 'dao-input dao-q-custom';
+  q1CustomInput.placeholder = '自定义视角或剧情走向（可选，如：切到某配角，直接摊牌）';
+  q1CustomInput.addEventListener('input', () => {
+    state.q1Custom = q1CustomInput.value;
+    refreshDraftFromSelection();
+  });
+
+  q1Section.append(q1Title, q1List, q1CustomInput);
+
+  // --- Q2 Section ---
+  const q2Section = document.createElement('div');
+  q2Section.className = 'dao-q-section';
+
+  const q2Title = document.createElement('div');
+  q2Title.className = 'dao-q-title';
+  q2Title.textContent = `Q2 · ${qs.q2.title}`;
+
+  const q2Chips = document.createElement('div');
+  q2Chips.className = 'dao-chip-group';
+
+  const q2DescHint = document.createElement('div');
+  q2DescHint.className = 'dao-chip-hint';
+  q2DescHint.hidden = true;
+
+  qs.q2.slots.forEach((slot, idx) => {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'dao-chip';
+    chip.textContent = slot.label;
+    chip.title = slot.desc || slot.label;
+    chip.setAttribute('aria-pressed', 'false');
+    chip.addEventListener('click', () => {
+      state.q2Index = state.q2Index === idx ? -1 : idx;
+      q2Chips.querySelectorAll('.dao-chip').forEach((node, i) => {
+        const selected = i === state.q2Index;
+        node.classList.toggle('is-selected', selected);
+        node.setAttribute('aria-pressed', String(selected));
+      });
+      if (state.q2Index >= 0 && slot.desc) {
+        q2DescHint.textContent = slot.desc;
+        q2DescHint.hidden = false;
+      } else {
+        q2DescHint.hidden = true;
+      }
+      refreshDraftFromSelection();
+    });
+    q2Chips.appendChild(chip);
+  });
+
+  const q2CustomInput = document.createElement('input');
+  q2CustomInput.type = 'text';
+  q2CustomInput.className = 'dao-input dao-q-custom';
+  q2CustomInput.placeholder = '补充拍法/节奏要求（可选）';
+  q2CustomInput.addEventListener('input', () => {
+    state.q2Custom = q2CustomInput.value;
+    refreshDraftFromSelection();
+  });
+
+  q2Section.append(q2Title, q2Chips, q2DescHint, q2CustomInput);
+
+  // --- Q3 Section ---
+  const q3Section = document.createElement('div');
+  q3Section.className = 'dao-q-section';
+
+  const q3Title = document.createElement('div');
+  q3Title.className = 'dao-q-title';
+  q3Title.textContent = `Q3 · ${qs.q3.title}`;
+
+  const q3Chips = document.createElement('div');
+  q3Chips.className = 'dao-chip-group';
+
+  qs.q3.slots.forEach((slot, idx) => {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'dao-chip';
+    chip.textContent = slot.label;
+    chip.title = slot.desc || slot.label;
+    const initSelected = idx === state.q3Index;
+    chip.classList.toggle('is-selected', initSelected);
+    chip.setAttribute('aria-pressed', String(initSelected));
+    chip.addEventListener('click', () => {
+      state.q3Index = state.q3Index === idx ? -1 : idx;
+      q3Chips.querySelectorAll('.dao-chip').forEach((node, i) => {
+        const selected = i === state.q3Index;
+        node.classList.toggle('is-selected', selected);
+        node.setAttribute('aria-pressed', String(selected));
+      });
+      refreshDraftFromSelection();
+    });
+    q3Chips.appendChild(chip);
+  });
+
+  const q3CustomInput = document.createElement('input');
+  q3CustomInput.type = 'text';
+  q3CustomInput.className = 'dao-input dao-q-custom';
+  q3CustomInput.placeholder = '补充 NSFW 或氛围偏好（可选，默认禁 R18G）';
+  q3CustomInput.addEventListener('input', () => {
+    state.q3Custom = q3CustomInput.value;
+    refreshDraftFromSelection();
+  });
+
+  q3Section.append(q3Title, q3Chips, q3CustomInput);
+
+  // --- Draft & Polish Action Area ---
+  const draftSection = document.createElement('div');
+  draftSection.className = 'dao-draft-section';
+
+  const draftHeader = document.createElement('div');
+  draftHeader.className = 'dao-q-title';
+  draftHeader.textContent = '本轮推进内容（可直接修改或 AI 润色）';
+
+  const draftActions = document.createElement('div');
+  draftActions.className = 'dao-draft-actions';
+
+  const polishDraftBtn = document.createElement('button');
+  polishDraftBtn.type = 'button';
+  polishDraftBtn.className = 'dao-btn dao-btn-accent';
+  polishDraftBtn.textContent = '✨ AI 润色';
+
+  polishDraftBtn.addEventListener('click', async () => {
+    const rawDraft = draftTextarea.value.trim();
+    if (!rawDraft) {
+      showFeedback(statusEl, '请先点选上方选项或在草稿框写几句想法再润色', true);
+      return;
+    }
+    if (polishDraftBtn.disabled) return;
+    polishDraftBtn.disabled = true;
+    const origLabel = polishDraftBtn.textContent;
+    polishDraftBtn.textContent = '润色中...';
+    showFeedback(statusEl, '正在调用 AI 润色推进内容...', false, 0);
+
+    try {
+      const curSettings = getSettings();
+      const contextSnippet = curSettings.polishIncludeContext ? getRecentContextSnippet() : '';
+      const { systemPrompt, userPrompt } = buildDraftPolishMessages(
+        rawDraft,
+        contextSnippet,
+        curSettings.polishPrompt,
+      );
+      const polished = await callPolishApi(systemPrompt, userPrompt, curSettings);
+      state.draftBeforePolish = rawDraft;
+      draftTextarea.value = polished;
+      undoDraftBtn.hidden = false;
+      showFeedback(statusEl, '润色完成！可直接修改或点发送');
+    } catch (error) {
+      showFeedback(statusEl, error instanceof Error ? error.message : '润色失败', true, 5000);
+    } finally {
+      polishDraftBtn.disabled = false;
+      polishDraftBtn.textContent = origLabel;
+    }
+  });
+
+  undoDraftBtn.addEventListener('click', () => {
+    if (state.draftBeforePolish === null) return;
+    draftTextarea.value = state.draftBeforePolish;
+    state.draftBeforePolish = null;
+    undoDraftBtn.hidden = true;
+    showFeedback(statusEl, '已撤销润色');
+  });
+
+  const sendPrimaryBtn = document.createElement('button');
+  sendPrimaryBtn.type = 'button';
+  sendPrimaryBtn.className = 'dao-btn dao-btn-primary dao-send-primary';
+  sendPrimaryBtn.textContent = settings.inputMode === 'direct-send' ? '直接发送' : '填入输入框';
+  sendPrimaryBtn.addEventListener('click', () => {
+    if (sendPrimaryBtn.disabled) return;
+    sendPrimaryBtn.disabled = true;
+    try {
+      const cur = getSettings();
+      applyTextToChat(draftTextarea.value, cur.inputMode, statusEl);
+    } finally {
+      setTimeout(() => {
+        sendPrimaryBtn.disabled = false;
+      }, 420);
+    }
+  });
+
+  draftActions.append(polishDraftBtn, undoDraftBtn, sendPrimaryBtn);
+  draftSection.append(draftHeader, draftTextarea, draftActions);
+
+  body.append(ruleDrawer, q1Section, q2Section, q3Section, draftSection);
+  panel.append(header, statusEl, body);
   return panel;
 }
 
@@ -470,7 +1118,6 @@ function renderAllMessages() {
       return;
     }
 
-    // Always hide the raw <dream_option> block in .mes_text so history never leaks pipe text.
     hideRawOptionNodes(mesText, extracted);
 
     const shouldShowPanel = !settings.onlyShowLatest || mesId === latestAiIdx;
@@ -479,14 +1126,20 @@ function renderAllMessages() {
       return;
     }
 
-    const sig = extracted.options.join('\u0001');
-    if (existingPanel && existingPanel.dataset.signature === sig) {
+    const isDirector = settings.mode === 'director';
+    const nextSig = isDirector
+      ? `director|${JSON.stringify(settings.directorQuestions)}|${extracted.options.join('\u0001')}`
+      : `classic|${extracted.options.join('\u0001')}`;
+
+    if (existingPanel && existingPanel.dataset.signature === nextSig) {
       syncAllPanelSettings(settings);
       return;
     }
 
     if (existingPanel) existingPanel.remove();
-    const panel = buildOptionPanel(extracted.options, settings, mesId);
+    const panel = isDirector
+      ? buildDirectorPanel(extracted.options, settings, mesId)
+      : buildClassicPanel(extracted.options, settings, mesId);
     const mesBlock = mesEl.querySelector('.mes_block') || mesText.parentElement || mesEl;
     if (mesText.parentElement === mesBlock) {
       mesText.insertAdjacentElement('afterend', panel);
@@ -523,9 +1176,29 @@ function syncSettingsForm(settings) {
   setVal('dao_theme', settings.theme);
   setVal('dao_input_mode', settings.inputMode);
   setVal('dao_custom_rules', settings.customRules);
+  setVal('dao_api_mode', settings.apiMode);
+  setVal('dao_api_base_url', settings.apiBaseUrl);
+  setVal('dao_api_key', settings.apiKey);
+  setVal('dao_api_model', settings.apiModel);
+  setVal('dao_polish_prompt', settings.polishPrompt);
   setChecked('dao_only_latest', settings.onlyShowLatest);
   setChecked('dao_strip_history', settings.stripHistoryFromPrompt);
   setChecked('dao_compat_tail', settings.compatTailBlock);
+  setChecked('dao_polish_context', settings.polishIncludeContext);
+
+  const countRow = root.querySelector('#dao_option_count_wrap');
+  if (countRow) {
+    countRow.hidden = settings.mode === 'director' || settings.mode === 'off';
+  }
+  const customApiBox = root.querySelector('#dao_custom_api_fields');
+  if (customApiBox) {
+    customApiBox.hidden = settings.apiMode !== 'custom-openai';
+  }
+
+  const ruleEditor = root.querySelector('.dao-rule-editor');
+  if (ruleEditor && typeof ruleEditor._syncFromSettings === 'function') {
+    ruleEditor._syncFromSettings(settings);
+  }
 }
 
 function mountSettingsPanel() {
@@ -545,24 +1218,21 @@ function mountSettingsPanel() {
   root.innerHTML = `
     <div class="inline-drawer">
       <div class="inline-drawer-toggle inline-drawer-header">
-        <b>梦境行动选项</b>
+        <b>梦境行动选项 · 群像导演台</b>
         <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
       </div>
       <div class="inline-drawer-content">
         <div class="dao-setting-row">
-          <label for="dao_mode">选项模式</label>
+          <label for="dao_mode">工作模式</label>
           <select id="dao_mode" class="text_pole">
+            <option value="director">群像导演台（Q1/Q2/Q3 可编辑问答 + AI 润色）</option>
+            <option value="nsfw">经典梦境选项 · NSFW 推进（6 项一键点选）</option>
+            <option value="normal">经典梦境选项 · 正常推进</option>
             <option value="off">关闭（不注入规则）</option>
-            <option value="normal">正常推进</option>
-            <option value="nsfw">NSFW 推进（自动切换，禁 R18G）</option>
           </select>
         </div>
 
         <div class="dao-setting-grid">
-          <div class="dao-setting-row">
-            <label for="dao_option_count">选项数量</label>
-            <input id="dao_option_count" class="text_pole" type="number" min="2" max="10" step="1" />
-          </div>
           <div class="dao-setting-row">
             <label for="dao_theme">简约皮肤</label>
             <select id="dao_theme" class="text_pole">
@@ -570,19 +1240,23 @@ function mountSettingsPanel() {
               <option value="light">简约浅白</option>
             </select>
           </div>
+          <div class="dao-setting-row">
+            <label for="dao_input_mode">默认点击行为</label>
+            <select id="dao_input_mode" class="text_pole">
+              <option value="append-input">追加到输入框</option>
+              <option value="direct-send">直接发送</option>
+            </select>
+          </div>
         </div>
 
-        <div class="dao-setting-row">
-          <label for="dao_input_mode">点击选项行为</label>
-          <select id="dao_input_mode" class="text_pole">
-            <option value="append-input">追加到输入框（推荐，可再编辑）</option>
-            <option value="direct-send">直接发送</option>
-          </select>
+        <div class="dao-setting-row" id="dao_option_count_wrap">
+          <label for="dao_option_count">经典模式选项数量</label>
+          <input id="dao_option_count" class="text_pole" type="number" min="2" max="10" step="1" />
         </div>
 
         <label class="dao-checkbox-row" for="dao_only_latest">
           <input id="dao_only_latest" type="checkbox" />
-          <span>仅在最新一条 AI 回复显示选项框（旧楼层仍自动隐藏原始标签）</span>
+          <span>仅在最新一条 AI 回复显示卡片（旧楼层仍自动隐藏原始标签）</span>
         </label>
 
         <label class="dao-checkbox-row" for="dao_strip_history">
@@ -592,31 +1266,89 @@ function mountSettingsPanel() {
 
         <label class="dao-checkbox-row" for="dao_compat_tail">
           <input id="dao_compat_tail" type="checkbox" />
-          <span>兼容 TRANS-AM 等带尾块预设（约束选项放在正文/存档/变量更新之后）</span>
+          <span>兼容 TRANS-AM 等带尾块预设（约束选项排在正文/存档/变量更新之后）</span>
         </label>
 
         <div class="dao-setting-row">
-          <label for="dao_custom_rules">附加自定义规则（可选，留空即用原版规则）</label>
-          <textarea id="dao_custom_rules" class="text_pole" rows="3" placeholder="例如：每条选项控制在25字以内；保留1条整活选项"></textarea>
+          <label for="dao_custom_rules">附加全局规则（可选，留空即按上方配置）</label>
+          <textarea id="dao_custom_rules" class="text_pole" rows="2" placeholder="例如：每条控制在30字以内；偏好暗黑悬疑基调"></textarea>
         </div>
 
+        <hr class="sysHR" />
+        <div class="dao-section-heading">Q1 / Q2 / Q3 自定义编辑面板（聊天卡片里点「⚙ 规则」也可直改）</div>
+        <div id="dao_settings_rule_editor_host"></div>
+
+        <hr class="sysHR" />
+        <div class="dao-section-heading">✨ AI 润色 API 配置</div>
+
+        <div class="dao-setting-row">
+          <label for="dao_api_mode">润色接口通道</label>
+          <select id="dao_api_mode" class="text_pole">
+            <option value="reuse-st">复用酒馆当前主 API（免填 Key、无跨域问题）</option>
+            <option value="custom-openai">自定义 OpenAI 兼容副 API（可用高速便宜小模型）</option>
+          </select>
+        </div>
+
+        <div id="dao_custom_api_fields" class="dao-custom-api-box">
+          <div class="dao-setting-row">
+            <label for="dao_api_base_url">副 API 地址（Base URL）</label>
+            <input id="dao_api_base_url" class="text_pole" type="text" placeholder="例如：https://api.openai.com/v1" />
+          </div>
+          <div class="dao-setting-row">
+            <label for="dao_api_key">API Key（仅保存在你本地酒馆设置，不打日志）</label>
+            <input id="dao_api_key" class="text_pole" type="password" autocomplete="off" placeholder="sk-..." />
+          </div>
+          <div class="dao-setting-row">
+            <label for="dao_api_model">模型名称（Model）</label>
+            <input id="dao_api_model" class="text_pole" type="text" placeholder="例如：gpt-4o-mini / deepseek-chat / gemini-2.5-flash" />
+          </div>
+        </div>
+
+        <label class="dao-checkbox-row" for="dao_polish_context">
+          <input id="dao_polish_context" type="checkbox" />
+          <span>润色本轮推进草稿时，自动附带最近 2 楼剧情摘要以贴合人名与上下文</span>
+        </label>
+
+        <div class="dao-setting-row">
+          <label for="dao_polish_prompt">润色系统提示词（可自定义润色风格）</label>
+          <textarea id="dao_polish_prompt" class="text_pole" rows="3"></textarea>
+        </div>
+
+        <div id="dao_api_test_status" class="dao-status" role="status" hidden></div>
+
         <div class="dao-setting-actions">
-          <button id="dao_reset_btn" type="button" class="menu_button">恢复默认设置</button>
+          <button id="dao_test_api_btn" type="button" class="menu_button">测试润色 API</button>
+          <button id="dao_reset_btn" type="button" class="menu_button">全部恢复默认</button>
         </div>
       </div>
     </div>
   `;
 
   host.appendChild(root);
+
+  const editorHost = root.querySelector('#dao_settings_rule_editor_host');
+  if (editorHost) {
+    const widget = createRuleEditorWidget({
+      compact: false,
+      onSaved: () => {
+        scheduleRender(10);
+      },
+    });
+    editorHost.appendChild(widget);
+  }
+
   syncSettingsForm(settings);
 
-  const onSelectChange = (id, key, transform = v => v) => {
+  const onFieldChange = (id, key, eventName = 'change', transform = v => v) => {
     const el = root.querySelector(`#${id}`);
     if (!el) return;
-    el.addEventListener('change', () => {
+    el.addEventListener(eventName, () => {
       const next = saveSettings({ [key]: transform(el.value) });
       syncExtensionPrompt();
       syncAllPanelSettings(next);
+      if (id === 'dao_mode' || id === 'dao_api_mode') {
+        syncSettingsForm(next);
+      }
       scheduleRender(10);
     });
   };
@@ -632,36 +1364,70 @@ function mountSettingsPanel() {
     });
   };
 
-  onSelectChange('dao_mode', 'mode');
-  onSelectChange('dao_option_count', 'optionCount', v => {
+  onFieldChange('dao_mode', 'mode');
+  onFieldChange('dao_theme', 'theme');
+  onFieldChange('dao_input_mode', 'inputMode');
+  onFieldChange('dao_option_count', 'optionCount', 'change', v => {
     const clamped = clampOptionCount(v);
     const input = root.querySelector('#dao_option_count');
     if (input) input.value = String(clamped);
     return clamped;
   });
-  onSelectChange('dao_theme', 'theme');
-  onSelectChange('dao_input_mode', 'inputMode');
+  onFieldChange('dao_custom_rules', 'customRules', 'input');
+  onFieldChange('dao_api_mode', 'apiMode');
+  onFieldChange('dao_api_base_url', 'apiBaseUrl', 'input', v => v.trim());
+  onFieldChange('dao_api_key', 'apiKey', 'input');
+  onFieldChange('dao_api_model', 'apiModel', 'input', v => v.trim());
+  onFieldChange('dao_polish_prompt', 'polishPrompt', 'input', v => (v.trim() ? v : DEFAULT_POLISH_PROMPT));
 
   onCheckChange('dao_only_latest', 'onlyShowLatest');
   onCheckChange('dao_strip_history', 'stripHistoryFromPrompt');
   onCheckChange('dao_compat_tail', 'compatTailBlock');
+  onCheckChange('dao_polish_context', 'polishIncludeContext');
 
-  const customRulesEl = root.querySelector('#dao_custom_rules');
-  if (customRulesEl) {
-    customRulesEl.addEventListener('input', () => {
-      saveSettings({ customRules: customRulesEl.value });
-      syncExtensionPrompt();
+  const testBtn = root.querySelector('#dao_test_api_btn');
+  const testStatus = root.querySelector('#dao_api_test_status');
+  if (testBtn) {
+    testBtn.addEventListener('click', async () => {
+      if (testBtn.disabled) return;
+      testBtn.disabled = true;
+      const orig = testBtn.textContent;
+      testBtn.textContent = '测试中...';
+      showFeedback(testStatus, '正在发送测试请求...', false, 0);
+      try {
+        const cur = getSettings();
+        const reply = await callPolishApi(
+          '你是连接测试助手，只需简短回复“连接正常”。',
+          '请回复“连接正常”。',
+          cur,
+        );
+        showFeedback(testStatus, `连接成功！模型返回：${reply.slice(0, 60)}`, false, 5000);
+      } catch (error) {
+        showFeedback(testStatus, error instanceof Error ? error.message : '测试失败', true, 6000);
+      } finally {
+        testBtn.disabled = false;
+        testBtn.textContent = orig;
+      }
     });
   }
 
   const resetBtn = root.querySelector('#dao_reset_btn');
   if (resetBtn) {
     resetBtn.addEventListener('click', () => {
-      const next = saveSettings({ ...DEFAULT_SETTINGS });
+      const cur = getSettings();
+      const next = saveSettings({
+        ...DEFAULT_SETTINGS,
+        directorQuestions: cloneDirectorQuestions(DEFAULT_DIRECTOR_QUESTIONS),
+        // Preserve API credentials so user does not lose their entered key on accidental reset
+        apiBaseUrl: cur.apiBaseUrl,
+        apiKey: cur.apiKey,
+        apiModel: cur.apiModel,
+      });
       syncSettingsForm(next);
       syncExtensionPrompt();
       syncAllPanelSettings(next);
       scheduleRender(10);
+      showFeedback(testStatus, '已恢复默认规则与外观（已保留已填副 API 凭据）');
     });
   }
 }
@@ -755,13 +1521,11 @@ function unmount() {
   if (settingsRoot) settingsRoot.remove();
 }
 
-// Registered globally per SillyTavern's manifest.generate_interceptor contract.
 globalThis.DreamActionOptions_interceptGeneration = async function (chat, _contextSize, _abort, type) {
-  if (!isActive) return;
+  if (!isActive || isPolishingInternal) return;
 
   const settings = getSettings();
 
-  // Do not inject action options during background quiet prompts or impersonation.
   if (type === 'quiet' || type === 'impersonate') {
     syncExtensionPrompt(true);
     return;
@@ -771,7 +1535,6 @@ globalThis.DreamActionOptions_interceptGeneration = async function (chat, _conte
   cleanChatForGeneration(chat, settings.stripHistoryFromPrompt);
 };
 
-// Lifecycle hooks for SillyTavern v1.17+ / v1.18+
 export function onActivate() {
   mount();
 }
@@ -792,7 +1555,6 @@ export function onClean() {
   }
 }
 
-// Legacy fallback for SillyTavern v1.14–v1.16 where manifest.hooks is not invoked.
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   const bootFallback = () => {
     if (!isActive) mount();

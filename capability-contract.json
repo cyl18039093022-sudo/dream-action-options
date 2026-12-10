@@ -20,6 +20,13 @@
       "fallback": "Logs a warning once and keeps rendering existing <dream_option> blocks without automatic prompt injection."
     },
     {
+      "id": "raw-polish-generation",
+      "owner": "sillytavern",
+      "symbol": "SillyTavern.getContext().generateRaw",
+      "required": false,
+      "fallback": "Users can switch the polish channel to custom OpenAI-compatible secondary API in extension settings."
+    },
+    {
       "id": "lifecycle-hooks",
       "owner": "sillytavern",
       "symbol": "manifest.hooks",

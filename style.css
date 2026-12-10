@@ -1,4 +1,5 @@
-/* Dream Action Options - Native SillyTavern Extension Styles
+/* Dream Action Options v1.1.0 - Native SillyTavern Extension Styles
+ * Mobile-first Ensemble Director Q&A Panel + Classic Option Cards
  * Two minimal skins: "tavern" (follows SillyTavern theme) and "light" (minimal light).
  */
 
@@ -7,18 +8,20 @@
 }
 
 .dao-panel {
-  --dao-bg: var(--SmartThemeBlurTintColor, rgba(24, 24, 28, 0.72));
+  --dao-bg: var(--SmartThemeBlurTintColor, rgba(24, 24, 28, 0.74));
   --dao-surface: color-mix(in srgb, var(--dao-bg) 86%, white 6%);
-  --dao-surface-hover: color-mix(in srgb, var(--dao-bg) 76%, var(--dao-accent) 14%);
+  --dao-surface-hover: color-mix(in srgb, var(--dao-bg) 74%, var(--dao-accent) 16%);
+  --dao-surface-active: color-mix(in srgb, var(--dao-bg) 68%, var(--dao-accent) 24%);
   --dao-border: var(--SmartThemeBorderColor, rgba(160, 160, 175, 0.28));
   --dao-text: var(--SmartThemeBodyColor, #e8e6ec);
   --dao-muted: color-mix(in srgb, var(--dao-text) 64%, transparent);
   --dao-accent: var(--SmartThemeEmColor, #8ea8db);
   --dao-pill-bg: color-mix(in srgb, var(--dao-text) 8%, transparent);
+  --dao-input-bg: color-mix(in srgb, var(--dao-bg) 92%, black 12%);
 
   box-sizing: border-box;
   margin: 10px 0 4px;
-  padding: 10px 12px;
+  padding: 11px 12px;
   border-radius: 12px;
   border: 1px solid var(--dao-border);
   background: var(--dao-bg);
@@ -33,11 +36,13 @@
   --dao-bg: #f7f7f5;
   --dao-surface: #ffffff;
   --dao-surface-hover: #eef2f8;
+  --dao-surface-active: #e2eaf7;
   --dao-border: #e1e4ea;
   --dao-text: #1f242b;
   --dao-muted: #656e7a;
   --dao-accent: #4b6cb7;
   --dao-pill-bg: rgba(31, 36, 43, 0.06);
+  --dao-input-bg: #ffffff;
 }
 
 .dao-panel * {
@@ -60,7 +65,7 @@
 }
 
 .dao-title {
-  font-size: 13px;
+  font-size: 13.5px;
   font-weight: 600;
   letter-spacing: 0.02em;
   color: var(--dao-text);
@@ -77,7 +82,8 @@
 .dao-controls {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+  flex-wrap: wrap;
 }
 
 .dao-pill {
@@ -86,7 +92,7 @@
   background: var(--dao-pill-bg);
   color: var(--dao-muted);
   border-radius: 8px;
-  padding: 4px 9px;
+  padding: 4px 8px;
   min-height: 30px;
   font-size: 12px;
   line-height: 1.2;
@@ -95,7 +101,8 @@
 }
 
 .dao-pill:hover,
-.dao-pill:focus-visible {
+.dao-pill:focus-visible,
+.dao-pill.is-active {
   color: var(--dao-text);
   border-color: var(--dao-accent);
   background: var(--dao-surface-hover);
@@ -103,34 +110,55 @@
 }
 
 .dao-status {
-  margin-top: 6px;
-  padding: 5px 9px;
+  margin-top: 7px;
+  padding: 6px 9px;
   border-radius: 8px;
   font-size: 12px;
+  line-height: 1.4;
   color: var(--dao-text);
   background: var(--dao-pill-bg);
 }
 
 .dao-status[data-error="1"] {
-  color: #d9534f;
-  background: rgba(217, 83, 79, 0.12);
+  color: #e05a56;
+  background: rgba(217, 83, 79, 0.14);
+}
+
+.dao-body {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  margin-top: 10px;
+}
+
+.dao-panel.is-collapsed .dao-body {
+  display: none;
+}
+
+.dao-q-section,
+.dao-draft-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.dao-q-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--dao-muted);
+  letter-spacing: 0.01em;
 }
 
 .dao-list {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 7px;
-  margin-top: 9px;
 }
 
 @media (min-width: 720px) {
   .dao-list {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-}
-
-.dao-panel.is-collapsed .dao-list {
-  display: none;
 }
 
 .dao-option {
@@ -140,7 +168,7 @@
   gap: 9px;
   width: 100%;
   min-height: 44px;
-  padding: 10px 11px;
+  padding: 9px 11px;
   border: 1px solid var(--dao-border);
   border-radius: 10px;
   background: var(--dao-surface);
@@ -148,7 +176,7 @@
   text-align: left;
   font: inherit;
   font-size: 13.5px;
-  line-height: 1.48;
+  line-height: 1.46;
   cursor: pointer;
   touch-action: pan-y;
   transition: background-color 140ms ease, border-color 140ms ease, transform 90ms ease;
@@ -159,6 +187,12 @@
   background: var(--dao-surface-hover);
   border-color: var(--dao-accent);
   outline: none;
+}
+
+.dao-option.is-selected {
+  background: var(--dao-surface-active);
+  border-color: var(--dao-accent);
+  box-shadow: inset 0 0 0 1px var(--dao-accent);
 }
 
 .dao-option:active {
@@ -192,12 +226,250 @@
   word-break: break-word;
 }
 
+.dao-chip-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.dao-chip {
+  appearance: none;
+  border: 1px solid var(--dao-border);
+  background: var(--dao-surface);
+  color: var(--dao-text);
+  border-radius: 9px;
+  padding: 7px 11px;
+  min-height: 36px;
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.3;
+  cursor: pointer;
+  touch-action: pan-y;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.dao-chip:hover,
+.dao-chip:focus-visible {
+  background: var(--dao-surface-hover);
+  border-color: var(--dao-accent);
+  outline: none;
+}
+
+.dao-chip.is-selected {
+  background: var(--dao-surface-active);
+  border-color: var(--dao-accent);
+  box-shadow: inset 0 0 0 1px var(--dao-accent);
+  font-weight: 600;
+}
+
+.dao-chip-hint {
+  font-size: 12px;
+  color: var(--dao-muted);
+  padding: 2px 2px 0;
+}
+
+.dao-input,
+.dao-textarea {
+  width: 100%;
+  border: 1px solid var(--dao-border, rgba(160, 160, 175, 0.3));
+  border-radius: 9px;
+  background: var(--dao-input-bg, var(--SmartThemeBlurTintColor, rgba(0, 0, 0, 0.2)));
+  color: var(--dao-text, var(--SmartThemeBodyColor, inherit));
+  padding: 8px 10px;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.45;
+  resize: vertical;
+}
+
+.dao-input:focus,
+.dao-textarea:focus {
+  border-color: var(--dao-accent, var(--SmartThemeEmColor, #8ea8db));
+  outline: none;
+}
+
+.dao-q-custom {
+  min-height: 36px;
+  padding: 6px 10px;
+  font-size: 12.5px;
+}
+
+.dao-draft-box {
+  min-height: 82px;
+}
+
+.dao-draft-actions,
+.dao-editor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+
+.dao-btn {
+  appearance: none;
+  border: 1px solid var(--dao-border, rgba(160, 160, 175, 0.35));
+  background: var(--dao-surface, rgba(255, 255, 255, 0.06));
+  color: var(--dao-text, inherit);
+  border-radius: 9px;
+  padding: 8px 13px;
+  min-height: 38px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
+}
+
+.dao-btn:hover,
+.dao-btn:focus-visible {
+  border-color: var(--dao-accent, #8ea8db);
+  background: var(--dao-surface-hover, rgba(142, 168, 219, 0.16));
+  outline: none;
+}
+
+.dao-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.dao-btn-accent {
+  border-color: var(--dao-accent, #8ea8db);
+  color: var(--dao-text, inherit);
+  background: color-mix(in srgb, var(--dao-accent, #8ea8db) 16%, transparent);
+}
+
+.dao-btn-primary {
+  margin-left: auto;
+  border-color: var(--dao-accent, #4b6cb7);
+  background: var(--dao-accent, #4b6cb7);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.dao-btn-primary:hover,
+.dao-btn-primary:focus-visible {
+  filter: brightness(1.07);
+  background: var(--dao-accent, #4b6cb7);
+}
+
+/* Inline & Settings Q1/Q2/Q3 Rule Editor */
+.dao-rule-drawer {
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px dashed var(--dao-border);
+  background: color-mix(in srgb, var(--dao-bg) 88%, black 8%);
+}
+
+.dao-panel[data-theme="light"] .dao-rule-drawer {
+  background: #f0f2f6;
+}
+
+.dao-rule-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.dao-editor-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.dao-editor-tab {
+  appearance: none;
+  border: 1px solid var(--dao-border, rgba(160, 160, 175, 0.3));
+  background: var(--dao-pill-bg, rgba(255, 255, 255, 0.05));
+  color: var(--dao-muted, inherit);
+  border-radius: 8px;
+  padding: 6px 6px;
+  min-height: 34px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.dao-editor-tab.is-active {
+  color: var(--dao-text, inherit);
+  border-color: var(--dao-accent, #8ea8db);
+  background: var(--dao-surface-active, rgba(142, 168, 219, 0.2));
+  font-weight: 600;
+}
+
+.dao-editor-hint {
+  font-size: 12px;
+  color: var(--dao-muted, inherit);
+  opacity: 0.85;
+  line-height: 1.4;
+}
+
+.dao-editor-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dao-field-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dao-field-row label {
+  font-size: 12px;
+  opacity: 0.85;
+}
+
+.dao-slot-edit-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 9px;
+  border: 1px solid var(--dao-border, rgba(160, 160, 175, 0.26));
+  background: var(--dao-surface, rgba(255, 255, 255, 0.04));
+}
+
+.dao-slot-edit-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.dao-slot-badge {
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--dao-pill-bg, rgba(142, 168, 219, 0.16));
+  color: var(--dao-accent, #8ea8db);
+}
+
+.dao-input-sm {
+  padding: 5px 8px;
+  font-size: 12.5px;
+}
+
+.dao-textarea-sm {
+  padding: 6px 8px;
+  font-size: 12.5px;
+  min-height: 52px;
+}
+
 /* Settings drawer inside SillyTavern Extensions tab */
 .dao-settings .inline-drawer-content {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 8px 4px 10px;
+  padding: 8px 4px 12px;
+}
+
+.dao-section-heading {
+  font-size: 13px;
+  font-weight: 600;
+  opacity: 0.95;
 }
 
 .dao-setting-grid {
@@ -217,6 +489,15 @@
   opacity: 0.9;
 }
 
+.dao-custom-api-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(160, 160, 175, 0.25));
+}
+
 .dao-checkbox-row {
   display: flex;
   align-items: flex-start;
@@ -234,5 +515,7 @@
 .dao-setting-actions {
   display: flex;
   justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
   padding-top: 2px;
 }
