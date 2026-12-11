@@ -1309,7 +1309,7 @@ function buildDirectorPanel({ sections, isAuxOverride, settings, mesId, signatur
     qTag: 'Q3',
     title: qs.q3.title,
     slots: qs.q3.slots,
-    placeholder: '补充 NSFW 烈度或细节偏好（可选，不选即纯剧情）',
+    placeholder: '补充 NSFW 烈度或细节偏好（可选，不选则顺其自然）',
     onSelectChange: val => {
       state.q3Text = val;
       refreshDraftFromSelection();
@@ -1710,7 +1710,7 @@ function mountSettingsPanel() {
 
         <label class="dao-checkbox-row" for="dao_decentralize_user">
           <input id="dao_decentralize_user" type="checkbox" />
-          <span>群像去主角中心化护栏（{{user}} 不在所选视角时允许退居幕后，不强行出场抢戏）</span>
+          <span>群像去主角中心化护栏（{{user}} 在场时自然伴随不抢戏，异地无关线才自然缺席）</span>
         </label>
 
         <div class="dao-setting-row">
