@@ -1,10 +1,10 @@
 {
-  "display_name": "梦境行动选项 · 群像导演台 (Dream Action Options)",
+  "display_name": "小导演",
   "loading_order": 120,
   "js": "index.js",
   "css": "style.css",
   "author": "Dream Action Options",
-  "version": "1.5.1",
+  "version": "1.5.3",
   "auto_update": false,
   "minimum_client_version": "1.14.0",
   "generate_interceptor": "DreamActionOptions_interceptGeneration",

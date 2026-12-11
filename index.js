@@ -1135,7 +1135,7 @@ function buildDirectorPanel({ sections, isAuxOverride, settings, mesId, signatur
   const panel = document.createElement('section');
   panel.className = 'dao-panel dao-panel--director';
   panel.setAttribute(PANEL_ATTR, '1');
-  panel.setAttribute('aria-label', '群像导演台');
+  panel.setAttribute('aria-label', '小导演');
   panel.dataset.mesId = String(mesId);
   panel.dataset.mode = 'director';
   panel.dataset.theme = settings.theme;
@@ -1189,7 +1189,7 @@ function buildDirectorPanel({ sections, isAuxOverride, settings, mesId, signatur
   ruleToggleBtn.setAttribute('aria-expanded', 'false');
 
   const badgeText = isAuxOverride ? '额外模型重刷' : `${q1Items.length} 线`;
-  const header = buildHeaderBar('群像导演台', badgeText, settings, [refreshBtn, ruleToggleBtn]);
+  const header = buildHeaderBar('小导演', badgeText, settings, [refreshBtn, ruleToggleBtn]);
 
   const body = document.createElement('div');
   body.className = 'dao-body';
@@ -1435,7 +1435,7 @@ function buildEmptyRescueBar(mesId, settings, isBusy = false) {
 
   const label = document.createElement('span');
   label.className = 'dao-title';
-  label.textContent = isBusy ? '群像导演台 · 正在由额外模型生成...' : '群像导演台（本楼暂无选项）';
+  label.textContent = isBusy ? '小导演 · 正在由额外模型生成...' : '小导演（本楼暂无选项）';
 
   const btn = document.createElement('button');
   btn.type = 'button';
@@ -1649,14 +1649,14 @@ function mountSettingsPanel() {
   root.innerHTML = `
     <div class="inline-drawer">
       <div class="inline-drawer-toggle inline-drawer-header">
-        <b>梦境行动选项 · 群像导演台</b>
+        <b>小导演</b>
         <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
       </div>
       <div class="inline-drawer-content">
         <div class="dao-setting-row">
           <label for="dao_mode">工作模式</label>
           <select id="dao_mode" class="text_pole">
-            <option value="director">群像导演台（Q1 动态视角行动 + Q2/Q3 固定双列可编辑 + AI 导演规划）</option>
+            <option value="director">小导演模式（Q1 动态视角行动 + Q2/Q3 双列可编辑 + AI 规划）</option>
             <option value="nsfw">经典梦境选项 · NSFW 推进（一键点选）</option>
             <option value="normal">经典梦境选项 · 正常推进</option>
             <option value="off">关闭（不注入规则）</option>
