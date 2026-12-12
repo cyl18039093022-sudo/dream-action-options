@@ -1257,6 +1257,37 @@ function buildDirectorPanel({ sections, isAuxOverride, settings, mesId, signatur
     cotWrap.hidden = true;
   }
 
+  let activeQTab = 'q1';
+  const qTabsBar = document.createElement('div');
+  qTabsBar.className = 'dao-q-tabs';
+  qTabsBar.setAttribute('role', 'tablist');
+
+  const qTabMeta = [
+    { key: 'q1', baseLabel: 'Q1 视角' },
+    { key: 'q2', baseLabel: 'Q2 方向' },
+    { key: 'q3', baseLabel: 'Q3 烈度' },
+  ];
+  const qTabButtons = {};
+
+  function syncQTabBadges() {
+    const q1Count = state.q1Items.length;
+    const q1HasCustom = Boolean(state.q1Custom.trim());
+    const q2Has = Boolean(state.q2Text || state.q2Custom.trim());
+    const q3Has = Boolean(state.q3Text || state.q3Custom.trim());
+
+    const updateTab = (key, suffix, hasSel) => {
+      const btn = qTabButtons[key];
+      if (!btn) return;
+      const meta = qTabMeta.find(t => t.key === key);
+      btn.textContent = suffix ? `${meta.baseLabel} ${suffix}` : meta.baseLabel;
+      btn.classList.toggle('has-selection', hasSel);
+    };
+
+    updateTab('q1', q1Count > 0 ? `(${q1Count})` : q1HasCustom ? '✓' : '', q1Count > 0 || q1HasCustom);
+    updateTab('q2', q2Has ? '✓' : '', q2Has);
+    updateTab('q3', q3Has ? '✓' : '', q3Has);
+  }
+
   function refreshDraftFromSelection() {
     const curSettings = getSettings();
     draftTextarea.value = assembleDirectorDirective({
@@ -1272,6 +1303,7 @@ function buildDirectorPanel({ sections, isAuxOverride, settings, mesId, signatur
     state.draftBeforePolish = null;
     undoDraftBtn.hidden = true;
     resetCotView();
+    syncQTabBadges();
   }
 
   const q1Section = buildQuestionCardSection({
@@ -1408,10 +1440,45 @@ function buildDirectorPanel({ sections, isAuxOverride, settings, mesId, signatur
     }
   });
 
+  const qSectionsMap = { q1: q1Section, q2: q2Section, q3: q3Section };
+
+  function setActiveQTab(nextKey) {
+    activeQTab = nextKey;
+    qTabMeta.forEach(t => {
+      const isCurrent = t.key === activeQTab;
+      const btn = qTabButtons[t.key];
+      if (btn) {
+        btn.classList.toggle('is-active', isCurrent);
+        btn.setAttribute('aria-selected', String(isCurrent));
+      }
+      const sec = qSectionsMap[t.key];
+      if (sec) {
+        sec.hidden = !isCurrent;
+      }
+    });
+  }
+
+  qTabMeta.forEach(t => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'dao-q-tab';
+    btn.setAttribute('role', 'tab');
+    btn.dataset.qtab = t.key;
+    btn.textContent = t.baseLabel;
+    btn.addEventListener('click', () => {
+      setActiveQTab(t.key);
+    });
+    qTabButtons[t.key] = btn;
+    qTabsBar.appendChild(btn);
+  });
+
+  setActiveQTab('q1');
+  syncQTabBadges();
+
   draftActions.append(polishDraftBtn, undoDraftBtn, sendPrimaryBtn);
   draftSection.append(draftHeader, cotWrap, draftTextarea, draftActions);
 
-  body.append(ruleDrawer, q1Section, q2Section, q3Section, draftSection);
+  body.append(ruleDrawer, qTabsBar, q1Section, q2Section, q3Section, draftSection);
   panel.append(header, statusEl, body);
   return panel;
 }

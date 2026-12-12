@@ -142,6 +142,52 @@
   gap: 7px;
 }
 
+.dao-q-section[hidden] {
+  display: none !important;
+}
+
+.dao-q-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.dao-q-tab {
+  appearance: none;
+  border: 1px solid var(--dao-border);
+  background: var(--dao-pill-bg);
+  color: var(--dao-muted);
+  border-radius: 9px;
+  padding: 7px 6px;
+  min-height: 36px;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+  touch-action: pan-y;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.dao-q-tab:hover,
+.dao-q-tab:focus-visible {
+  color: var(--dao-text);
+  border-color: var(--dao-accent);
+  outline: none;
+}
+
+.dao-q-tab.has-selection {
+  color: var(--dao-text);
+}
+
+.dao-q-tab.is-active {
+  color: var(--dao-text);
+  border-color: var(--dao-accent);
+  background: var(--dao-surface-active);
+  box-shadow: inset 0 0 0 1px var(--dao-accent);
+  font-weight: 600;
+}
+
 .dao-q-title-row {
   display: flex;
   align-items: baseline;
